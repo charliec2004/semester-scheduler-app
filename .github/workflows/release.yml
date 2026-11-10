@@ -43,12 +43,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          # Version comes from the "packageManager" field
+          package_json_file: electron-app/package.json
+
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-          cache-dependency-path: electron-app/package-lock.json
+          cache: 'pnpm'
+          cache-dependency-path: electron-app/pnpm-lock.yaml
 
       - name: Setup Python
         uses: actions/setup-python@v6
@@ -62,15 +68,15 @@ jobs:
 
       - name: Install Node dependencies
         working-directory: electron-app
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Run linter
         working-directory: electron-app
-        run: npm run lint
+        run: pnpm run lint
 
       - name: Run renderer tests
         working-directory: electron-app
-        run: npm test
+        run: pnpm test
 
       - name: Run Python tests
         run: pytest -q
@@ -101,11 +107,11 @@ jobs:
           unset CSC_NAME
           # Build architectures separately to avoid hdiutil race conditions
           echo "Building ARM64..."
-          npm run package -- --mac --arm64 --publish never
+          pnpm run package -- --mac --arm64 --publish never
           echo "Waiting for disk to settle..."
           sleep 10
           echo "Building x64..."
-          npm run package -- --mac --x64 --publish never
+          pnpm run package -- --mac --x64 --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Disable code signing identity auto-discovery
@@ -114,7 +120,7 @@ jobs:
       - name: Build Electron app (Windows)
         if: matrix.platform == 'win'
         working-directory: electron-app
-        run: npm run package -- --win --publish never
+        run: pnpm run package -- --win --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -165,7 +171,7 @@ jobs:
       - name: Build Electron app (Linux)
         if: matrix.platform == 'linux'
         working-directory: electron-app
-        run: npm run package -- --linux --publish never
+        run: pnpm run package -- --linux --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -264,7 +270,7 @@ jobs:
 
       # Create GitHub Release
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           files: release-assets/*
           generate_release_notes: true

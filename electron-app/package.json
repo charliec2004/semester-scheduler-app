@@ -12,11 +12,11 @@
   },
   "main": "dist/main/main/main.js",
   "scripts": {
-    "dev": "concurrently \"npm run dev:main\" \"npm run dev:renderer\" \"npm run start:dev\"",
+    "dev": "concurrently \"pnpm run dev:main\" \"pnpm run dev:renderer\" \"pnpm run start:dev\"",
     "dev:main": "tsc -p tsconfig.main.json --watch",
     "dev:renderer": "vite",
     "start:dev": "wait-on tcp:3000 && cross-env ELECTRON_RENDERER_URL=http://localhost:3000 electron .",
-    "build": "npm run build:main && npm run build:renderer",
+    "build": "pnpm run build:main && pnpm run build:renderer",
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "vite build",
     "start": "electron .",
@@ -26,14 +26,14 @@
     "lint": "eslint src --ext .ts,.tsx",
     "bundle-python": "bash scripts/bundle-python.sh",
     "bundle-python:win": "powershell -ExecutionPolicy Bypass -File scripts/bundle-python.ps1",
-    "package": "npm run build && electron-builder",
-    "package:mac": "npm run build && electron-builder --mac",
-    "package:win": "npm run build && electron-builder --win",
-    "package:linux": "npm run build && electron-builder --linux",
-    "dist": "npm run bundle-python && npm run package",
-    "dist:mac": "npm run bundle-python && npm run package:mac",
-    "dist:win": "npm run bundle-python:win && npm run package:win",
-    "dist:linux": "npm run bundle-python && npm run package:linux"
+    "package": "pnpm run build && electron-builder",
+    "package:mac": "pnpm run build && electron-builder --mac",
+    "package:win": "pnpm run build && electron-builder --win",
+    "package:linux": "pnpm run build && electron-builder --linux",
+    "dist": "pnpm run bundle-python && pnpm run package",
+    "dist:mac": "pnpm run bundle-python && pnpm run package:mac",
+    "dist:win": "pnpm run bundle-python:win && pnpm run package:win",
+    "dist:linux": "pnpm run bundle-python && pnpm run package:linux"
   },
   "build": {
     "appId": "com.scheduler.semester",
@@ -133,5 +133,6 @@
     "wait-on": "^9.0.5",
     "zustand": "^4.4.7"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "packageManager": "pnpm@9.15.9"
 }

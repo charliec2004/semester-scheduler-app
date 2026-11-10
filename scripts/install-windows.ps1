@@ -12,28 +12,31 @@ Write-Host "🚀 Building Scheduler for Windows..." -ForegroundColor Cyan
 # Navigate to electron-app
 Set-Location $ElectronApp
 
+# Use pnpm (version pinned via "packageManager" in package.json); fall back to npx if pnpm is not installed
+function Invoke-Pnpm { if (Get-Command pnpm -ErrorAction SilentlyContinue) { & pnpm @args } else { & npx --yes pnpm@9.15.9 @args } }
+
 # Install dependencies if needed
 if (-not (Test-Path "node_modules")) {
     Write-Host "📦 Installing Node.js dependencies..." -ForegroundColor Yellow
-    npm install
+    Invoke-Pnpm install --frozen-lockfile
 }
 
 # Bundle standalone Python with all dependencies
 Write-Host "🐍 Bundling Python environment..." -ForegroundColor Yellow
 $PythonBundle = Join-Path $ElectronApp "python-bundle\python"
 if (-not (Test-Path $PythonBundle)) {
-    npm run bundle-python:win
+    Invoke-Pnpm run bundle-python:win
 } else {
     Write-Host "   Python bundle already exists, skipping..." -ForegroundColor Gray
 }
 
 # Build the app
 Write-Host "🔨 Building application..." -ForegroundColor Yellow
-npm run build
+Invoke-Pnpm run build
 
 # Package for Windows
 Write-Host "📦 Packaging for Windows..." -ForegroundColor Yellow
-npm run package:win
+Invoke-Pnpm run package:win
 
 # Resolve both electron-builder's local name (Scheduler.Setup.X.Y.Z.exe) and
 # the normalized release name (Scheduler-Setup-X.Y.Z.exe).

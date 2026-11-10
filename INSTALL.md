@@ -11,7 +11,7 @@ This guide explains how to build and install the Scheduler app on macOS, Windows
 End users don't need anything installed. For developers building the app:
 
 - [Node.js](https://nodejs.org/) v18 or higher
-- npm (comes with Node.js)
+- [pnpm](https://pnpm.io/installation) (or run `corepack enable`; version is pinned in `electron-app/package.json`)
 - Internet connection (to download standalone Python during build)
 
 ## Quick Install (Automated)
@@ -44,7 +44,7 @@ These scripts will build a fully self-contained app with bundled Python.
 
 ```bash
 cd electron-app
-npm install
+pnpm install
 ```
 
 ### Step 2: Bundle Python Environment
@@ -53,30 +53,30 @@ This downloads a standalone Python and installs all required packages:
 
 ```bash
 # macOS / Linux
-npm run bundle-python
+pnpm run bundle-python
 
 # Windows (PowerShell)
-npm run bundle-python:win
+pnpm run bundle-python:win
 ```
 
 ### Step 3: Build and Package
 
 ```bash
 # Build TypeScript and bundle
-npm run build
+pnpm run build
 
 # Package for your platform
-npm run package:mac    # macOS
-npm run package:win    # Windows
-npm run package:linux  # Linux
+pnpm run package:mac    # macOS
+pnpm run package:win    # Windows
+pnpm run package:linux  # Linux
 ```
 
 Or use the combined command:
 
 ```bash
-npm run dist:mac    # Bundle Python + Build + Package for macOS
-npm run dist:win    # Bundle Python + Build + Package for Windows
-npm run dist:linux  # Bundle Python + Build + Package for Linux
+pnpm run dist:mac    # Bundle Python + Build + Package for macOS
+pnpm run dist:win    # Bundle Python + Build + Package for Windows
+pnpm run dist:linux  # Bundle Python + Build + Package for Linux
 ```
 
 ---
@@ -146,16 +146,16 @@ sudo dpkg -i release/scheduler_*_amd64.deb
 
 | Script | Description |
 |--------|-------------|
-| `npm run dev` | Start development mode |
-| `npm run build` | Build TypeScript and renderer |
-| `npm run bundle-python` | Download and bundle standalone Python (macOS/Linux) |
-| `npm run bundle-python:win` | Download and bundle standalone Python (Windows) |
-| `npm run package:mac` | Build + package for macOS |
-| `npm run package:win` | Build + package for Windows |
-| `npm run package:linux` | Build + package for Linux |
-| `npm run dist:mac` | Full build: bundle Python + build + package for macOS |
-| `npm run dist:win` | Full build: bundle Python + build + package for Windows |
-| `npm run dist:linux` | Full build: bundle Python + build + package for Linux |
+| `pnpm run dev` | Start development mode |
+| `pnpm run build` | Build TypeScript and renderer |
+| `pnpm run bundle-python` | Download and bundle standalone Python (macOS/Linux) |
+| `pnpm run bundle-python:win` | Download and bundle standalone Python (Windows) |
+| `pnpm run package:mac` | Build + package for macOS |
+| `pnpm run package:win` | Build + package for Windows |
+| `pnpm run package:linux` | Build + package for Linux |
+| `pnpm run dist:mac` | Full build: bundle Python + build + package for macOS |
+| `pnpm run dist:win` | Full build: bundle Python + build + package for Windows |
+| `pnpm run dist:linux` | Full build: bundle Python + build + package for Linux |
 
 ---
 
@@ -184,8 +184,8 @@ Make the AppImage executable: `chmod +x Scheduler-*.AppImage`
 ### Build fails with "python-bundle not found"
 Run the bundle script first:
 ```bash
-npm run bundle-python  # macOS/Linux
-npm run bundle-python:win  # Windows
+pnpm run bundle-python  # macOS/Linux
+pnpm run bundle-python:win  # Windows
 ```
 
 ### Large app size

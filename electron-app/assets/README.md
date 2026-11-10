@@ -13,11 +13,8 @@ This directory contains application icons for different platforms.
 Use a tool like `electron-icon-builder` or online converters:
 
 ```bash
-# Install the tool
-npm install -g electron-icon-builder
-
-# Generate icons from SVG
-electron-icon-builder --input=icon.svg --output=./
+# Generate icons from SVG (electron-icon-builder is already a devDependency of electron-app)
+pnpm exec electron-icon-builder --input=icon.svg --output=./
 ```
 
 Or use online tools:

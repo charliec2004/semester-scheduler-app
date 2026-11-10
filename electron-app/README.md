@@ -26,14 +26,14 @@ A sleek, accessible desktop application for generating optimized weekly schedule
 cd electron-app
 
 # Install dependencies
-npm install
+pnpm install
 
 # Start full development mode (main watcher + Vite + Electron)
-npm run dev
+pnpm run dev
 
 # Launch the built desktop app
-npm run build
-npm start
+pnpm run build
+pnpm start
 ```
 
 ## Project Structure
@@ -60,15 +60,15 @@ electron-app/
 
 ```bash
 # Build everything
-npm run build
+pnpm run build
 
 # Package for current platform
-npm run package
+pnpm run package
 
 # Package for specific platforms
-npm run package:mac
-npm run package:win
-npm run package:linux
+pnpm run package:mac
+pnpm run package:win
+pnpm run package:linux
 ```
 
 ### Bundling Python
@@ -87,10 +87,10 @@ The app requires a Python environment with OR-Tools. For distribution:
 
 ```bash
 # Run unit tests
-npm test
+pnpm test
 
 # Run E2E tests (requires built app)
-npm run test:e2e
+pnpm run test:e2e
 ```
 
 ## Keyboard Shortcuts

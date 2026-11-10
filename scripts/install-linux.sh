@@ -13,28 +13,35 @@ echo "🚀 Building Scheduler for Linux..."
 # Navigate to electron-app
 cd "$ELECTRON_APP"
 
+# Use pnpm (version pinned via "packageManager" in package.json); fall back to npx if pnpm is not installed
+if command -v pnpm >/dev/null 2>&1; then
+    PNPM="pnpm"
+else
+    PNPM="npx --yes pnpm@9.15.9"
+fi
+
 # Install dependencies if needed
 if [ ! -d "node_modules" ]; then
     echo "📦 Installing Node.js dependencies..."
-    npm install
+    $PNPM install
 fi
 
 # Bundle standalone Python with all dependencies
 echo "🐍 Bundling Python environment..."
 if [ ! -d "python-bundle/python" ]; then
     chmod +x scripts/bundle-python.sh
-    npm run bundle-python
+    $PNPM run bundle-python
 else
     echo "   Python bundle already exists, skipping..."
 fi
 
 # Build the app
 echo "🔨 Building application..."
-npm run build
+$PNPM run build
 
 # Package for Linux
 echo "📦 Packaging for Linux..."
-npm run package:linux
+$PNPM run package:linux
 
 # Find the AppImage
 APPIMAGE=$(find release -maxdepth 1 -name "Scheduler-*.AppImage" -type f | head -1)

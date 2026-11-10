@@ -8,8 +8,7 @@
 #   ./scripts/bump-version.sh 1.0.3
 #
 # Files updated:
-#   - electron-app/package.json
-#   - electron-app/package-lock.json
+#   - electron-app/package.json (pnpm-lock.yaml does not record the app version)
 #   - docs/script.js
 # =============================================================================
 
@@ -93,10 +92,9 @@ update_file() {
     fi
 }
 
-# 1. Keep both npm version files synchronized without creating a Git tag.
-npm --prefix "$PROJECT_ROOT/electron-app" version "$NEW_VERSION" --no-git-tag-version --allow-same-version >/dev/null
+# 1. Update the app version in package.json (no Git tag; pnpm-lock.yaml has no app version).
+node -e 'const fs=require("fs");const f=process.argv[1];const p=JSON.parse(fs.readFileSync(f,"utf8"));p.version=process.argv[2];fs.writeFileSync(f,JSON.stringify(p,null,2)+"\n")' "$PROJECT_ROOT/electron-app/package.json" "$NEW_VERSION"
 echo -e "  ${GREEN}✓${NC} Updated: electron-app/package.json"
-echo -e "  ${GREEN}✓${NC} Updated: electron-app/package-lock.json"
 
 # 2. Update docs/script.js (the @version tag in JSDoc comment)
 # Pattern uses extended regex: [0-9]+ matches one or more digits
@@ -124,14 +122,6 @@ if [ "$PACKAGE_VERSION" == "$NEW_VERSION" ]; then
     echo -e "  ${GREEN}✓${NC} electron-app/package.json: $PACKAGE_VERSION"
 else
     echo -e "  ${RED}✗${NC} electron-app/package.json: $PACKAGE_VERSION (expected $NEW_VERSION)"
-fi
-
-# Check electron-app/package-lock.json
-LOCKFILE_VERSION=$(grep -m 1 -o '"version": "[^"]*"' "$PROJECT_ROOT/electron-app/package-lock.json" | cut -d'"' -f4)
-if [ "$LOCKFILE_VERSION" == "$NEW_VERSION" ]; then
-    echo -e "  ${GREEN}✓${NC} electron-app/package-lock.json: $LOCKFILE_VERSION"
-else
-    echo -e "  ${RED}✗${NC} electron-app/package-lock.json: $LOCKFILE_VERSION (expected $NEW_VERSION)"
 fi
 
 # Check docs/script.js
