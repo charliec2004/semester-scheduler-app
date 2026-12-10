@@ -93,7 +93,7 @@ def print_schedule(
         days_worked = []
 
         for d in days:
-            day_slots = sum(solver.value(work[e, d, t]) for t in time_slots)
+            day_slots = sum(solver.value(work[e, d, t]) for t in time_slots if (e, d, t) in work)
             if day_slots > 0:
                 day_hours = slots_to_hours(day_slots)
                 days_worked.append(f"{d}({day_hours:.1f}h)")

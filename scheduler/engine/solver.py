@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections import defaultdict
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 import threading
 
 from ortools.sat.python import cp_model
@@ -104,12 +106,287 @@ def _shift_length_day_score(day_slots: int, *, preferred_slots: int) -> int:
     return day_slots - SHIFT_LENGTH_DAILY_COST - abs(day_slots - preferred_slots)
 
 
-def solve_schedule(
+def _contiguous_runs(sorted_slots: list[int]) -> list[tuple[int, int]]:
+    """Return maximal contiguous inclusive (start, end) ranges from sorted slot indices."""
+    if not sorted_slots:
+        return []
+    runs: list[tuple[int, int]] = []
+    run_start = prev = sorted_slots[0]
+    for s in sorted_slots[1:]:
+        if s == prev + 1:
+            prev = s
+        else:
+            runs.append((run_start, prev))
+            run_start = prev = s
+    runs.append((run_start, prev))
+    return runs
+
+
+def _create_run_slot_vars(
+    model: cp_model.CpModel,
+    runs: list[tuple[int, int]],
+    *,
+    min_len: int,
+    max_blocks: int,
+    name_fn,
+) -> dict[int, cp_model.IntVar]:
+    """Create BoolVars for slots in contiguous runs, collapsing guaranteed-equal middle slots.
+
+    When max_blocks == 1 and a run [a, b] has length < 2 * min_len, every valid block
+    inside [a, b] covers every slot in [b - min_len + 1, a + min_len - 1], so those
+    slots are identically equal and share a single BoolVar.
+    """
+    slot_vars: dict[int, cp_model.IntVar] = {}
+    effective_min = max(1, min_len)
+    for a, b in runs:
+        if max_blocks == 1 and effective_min > 1:
+            mid_lo = b - effective_min + 1
+            mid_hi = a + effective_min - 1
+        else:
+            mid_lo = 1
+            mid_hi = 0
+        mid_var: cp_model.IntVar | None = None
+        for t in range(a, b + 1):
+            if mid_lo <= t <= mid_hi:
+                if mid_var is None:
+                    mid_var = model.new_bool_var(name_fn(t))
+                slot_vars[t] = mid_var
+            else:
+                slot_vars[t] = model.new_bool_var(name_fn(t))
+    return slot_vars
+
+
+def _add_contiguous_block_constraints(
+    model: cp_model.CpModel,
+    slot_vars: dict[int, cp_model.IntVar],
+    runs: list[tuple[int, int]],
+    *,
+    min_len: int,
+    max_len: int | None,
+    max_blocks: int,
+    prefix: str,
+    forced_active: bool = False,
+) -> cp_model.IntVar | int:
+    """Enforce contiguity and [min_len, max_len] block bounds using start indicators only.
+
+    Returns a BoolVar (or constant 1 if forced_active) that is 1 iff at least one slot is active.
+    """
+    start_vars: list[cp_model.IntVar] = []
+    effective_min = max(1, min_len)
+
+    if max_blocks == 1:
+        for a, b in runs:
+            last_valid_start = b - effective_min + 1
+            # First slot of a contiguous run starts a block iff it is active.
+            s_a = slot_vars[a]
+            start_vars.append(s_a)
+            if effective_min > 1:
+                min_target = slot_vars[a + effective_min - 1]
+                if min_target is not s_a:
+                    model.add_implication(s_a, min_target)
+            if max_len is not None and a + max_len <= b:
+                model.add_bool_or([s_a.Not(), slot_vars[a + max_len].Not()])
+
+            for t in range(a + 1, b + 1):
+                x_curr = slot_vars[t]
+                x_prev = slot_vars[t - 1]
+                if t <= last_valid_start:
+                    s_t = model.new_bool_var(f"{prefix}_start[{t}]")
+                    # Exact equivalence: s_t <=> (x_curr AND NOT x_prev)
+                    model.add_implication(s_t, x_curr)
+                    model.add_implication(s_t, x_prev.Not())
+                    model.add_bool_or([s_t, x_curr.Not(), x_prev])
+                    start_vars.append(s_t)
+                    if effective_min > 1:
+                        min_target = slot_vars[t + effective_min - 1]
+                        if min_target is not s_t:
+                            model.add_implication(s_t, min_target)
+                    if max_len is not None and t + max_len <= b:
+                        model.add_bool_or([s_t.Not(), slot_vars[t + max_len].Not()])
+                elif x_curr is not x_prev:
+                    # Fewer than min_len slots remain in this run, so a new block cannot start here.
+                    model.add_implication(x_curr, x_prev)
+
+        if forced_active:
+            active: cp_model.IntVar | int = 1
+            model.add_exactly_one(start_vars)
+        elif len(start_vars) == 1:
+            active = start_vars[0]
+        else:
+            active = model.new_bool_var(f"{prefix}_active")
+            model.add_exactly_one([active.Not(), *start_vars])
+
+        # Tightening linear bounds for LP relaxation (implied by the clauses above)
+        total_expr = sum(slot_vars.values())
+        if effective_min > 1:
+            model.add(total_expr >= effective_min * active)
+        if max_len is not None and len(slot_vars) > max_len:
+            model.add(total_expr <= max_len * active)
+        return active
+
+    # Multi-block case (split shifts caused by non-contiguous forced timesets)
+    for a, b in runs:
+        start_vars.append(slot_vars[a])
+        for t in range(a + 1, b + 1):
+            x_curr = slot_vars[t]
+            x_prev = slot_vars[t - 1]
+            s_t = model.new_bool_var(f"{prefix}_start[{t}]")
+            model.add_implication(s_t, x_curr)
+            model.add_implication(s_t, x_prev.Not())
+            model.add_bool_or([s_t, x_curr.Not(), x_prev])
+            start_vars.append(s_t)
+
+    model.add(sum(start_vars) <= max_blocks)
+    if max_len is not None and len(slot_vars) > max_len:
+        model.add(sum(slot_vars.values()) <= max_len)
+    return 1 if forced_active else model.new_bool_var(f"{prefix}_active")
+
+
+def _build_coarse_grid_model(built: dict[str, Any], *, step: int) -> cp_model.CpModel:
+    """Clone the CP-SAT model and tie adjacent non-forced slots within each `step`-slot bucket.
+
+    Every feasible solution of the resulting coarse-grid model is a valid feasible solution
+    of the full 10-minute model with identical variable indices.
+    """
+    model: cp_model.CpModel = built["model"]
+    warm = cp_model.CpModel()
+    warm.Proto().CopyFrom(model.Proto())
+
+    work = built["work"]
+    assign = built["assign"]
+    work_runs = built["work_runs"]
+    role_runs = built["role_runs"]
+    forced_assignments = built["forced_assignments"]
+
+    forced_roles_at_slot: dict[tuple[str, str, int], set[str]] = {}
+    for (e, d, t, r) in forced_assignments:
+        forced_roles_at_slot.setdefault((e, d, t), set()).add(r)
+
+    warm_csts = warm.Proto().constraints
+    seen_pairs: set[tuple[int, int]] = set()
+
+    def tie(idx1: int, idx2: int) -> None:
+        if idx1 == idx2:
+            return
+        pair = (idx1, idx2) if idx1 < idx2 else (idx2, idx1)
+        if pair in seen_pairs:
+            return
+        seen_pairs.add(pair)
+        cst = warm_csts.add()
+        cst.linear.vars.extend([idx1, idx2])
+        cst.linear.coeffs.extend([1, -1])
+        cst.linear.domain.extend([0, 0])
+
+    for (e, d), runs in work_runs.items():
+        for a, b in runs:
+            for t in range(a + 1, b + 1):
+                if t % step != 0 and forced_roles_at_slot.get((e, d, t)) == forced_roles_at_slot.get((e, d, t - 1)):
+                    tie(work[(e, d, t)].index, work[(e, d, t - 1)].index)
+
+    for (e, d, r), runs in role_runs.items():
+        for a, b in runs:
+            for t in range(a + 1, b + 1):
+                if t % step != 0 and ((e, d, t, r) in forced_assignments) == ((e, d, t - 1, r) in forced_assignments):
+                    tie(assign[(e, d, t, r)].index, assign[(e, d, t - 1, r)].index)
+
+    return warm
+
+
+class _WarmStartStopCallback(cp_model.CpSolverSolutionCallback):
+    """Stop warm-start optimization once a feasible solution is found past `soft_limit` seconds."""
+
+    def __init__(self, soft_limit: float) -> None:
+        super().__init__()
+        self._soft_limit = soft_limit
+
+    def on_solution_callback(self) -> None:
+        if self.wall_time >= self._soft_limit:
+            self.stop_search()
+
+
+def _apply_coarse_grid_warm_start(
+    built: dict[str, Any],
+    *,
+    solver_max_time: float,
+    num_workers: int | None,
+    effective_workers: int,
+) -> float:
+    """Try a fast coarse-grid (60m, fallback 30m) solve to populate `model.solution_hint`.
+
+    Returns wall seconds spent in warm start.
+    """
+    model: cp_model.CpModel = built["model"]
+    if solver_max_time < 5 or len(model.Proto().variables) < 2000:
+        return 0.0
+
+    t0 = time.perf_counter()
+    hard_budget = min(5.0 if effective_workers == 1 else 3.5, solver_max_time * 0.30)
+    soft_budget = min(2.5, hard_budget)
+
+    for step in (6, 3):
+        elapsed = time.perf_counter() - t0
+        rem = hard_budget - elapsed
+        if rem < 0.3:
+            break
+
+        warm_model = _build_coarse_grid_model(built, step=step)
+        warm_solver = cp_model.CpSolver()
+        warm_solver.parameters.max_time_in_seconds = rem
+        warm_solver.parameters.cp_model_probing_level = 0
+        warm_solver.parameters.linearization_level = 0
+        warm_workers = min(effective_workers, 4) if effective_workers > 1 else 1
+        warm_solver.parameters.num_workers = warm_workers
+        if warm_workers == 1:
+            warm_solver.parameters.interleave_search = True
+            warm_solver.parameters.interleave_batch_size = 4
+            warm_solver.parameters.subsolvers.extend(["no_lp", "core"])
+            warm_solver.parameters.use_lns = True
+
+        cb = _WarmStartStopCallback(soft_limit=min(soft_budget, rem))
+        warm_status = warm_solver.solve(warm_model, cb)
+        if warm_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            sol = list(warm_solver.response_proto.solution)
+            hint = model.Proto().solution_hint
+            hint.Clear()
+            hint.vars.extend(range(len(sol)))
+            hint.values.extend(sol)
+            break
+        if warm_status != cp_model.INFEASIBLE:
+            break
+
+    return time.perf_counter() - t0
+
+
+def _configure_main_solver_parameters(
+    solver: cp_model.CpSolver,
+    *,
+    model: cp_model.CpModel,
+    time_limit: float,
+    num_workers: int | None,
+    effective_workers: int,
+) -> None:
+    """Configure CP-SAT parameters for fast presolve and strong primal/dual search."""
+    solver.parameters.max_time_in_seconds = time_limit
+    solver.parameters.cp_model_probing_level = 0
+    if num_workers is not None and num_workers > 0:
+        solver.parameters.num_workers = num_workers
+    if effective_workers == 1 and len(model.Proto().variables) >= 500:
+        solver.parameters.interleave_search = True
+        solver.parameters.interleave_batch_size = 4
+        if len(model.Proto().solution_hint.vars) > 0:
+            solver.parameters.subsolvers.extend(["core"])
+        else:
+            solver.parameters.subsolvers.extend(["no_lp", "core"])
+        solver.parameters.use_lns = True
+    elif effective_workers >= 6 and len(model.Proto().variables) >= 2000:
+        # Free two redundant LP workers so more cores drive LNS and peak RSS stays lower.
+        solver.parameters.ignore_subsolvers.extend(["quick_restart", "reduced_costs"])
+
+
+def _build_scheduling_model(
     staff_csv: Path,
     requirements_csv: Path,
-    output_path: Path,
-    solver_max_time: int = DEFAULT_SOLVER_MAX_TIME,
-    favored_employees: dict[str, float] | None = None,  # employee name -> multiplier
+    favored_employees: dict[str, float] | None = None,
     training_requests: List[TrainingRequest] | None = None,
     favored_departments: dict[str, float] | None = None,
     favored_frontdesk_departments: dict[str, float] | None = None,
@@ -117,11 +394,9 @@ def solve_schedule(
     favored_employee_depts: List[FavoredEmployeeDepartment] | None = None,
     shift_time_preferences: List["ShiftTimePreference"] | None = None,
     equality_requests: List[EqualityRequest] | None = None,
-    show_progress: bool = False,
     front_desk_enabled: bool = True,
     enforce_min_dept_block: bool = True,
     enforce_favored_two_hour_minimum: bool = True,
-    # Settings overrides (from UI Settings panel)
     min_slots_override: int | None = None,
     max_slots_override: int | None = None,
     front_desk_weight_override: int | None = None,
@@ -170,8 +445,8 @@ def solve_schedule(
     year2_target_multiplier_override: float | None = None,
     year3_target_multiplier_override: float | None = None,
     year4_target_multiplier_override: float | None = None,
-):
-    """Main function to build and solve the scheduling model"""
+) -> dict[str, Any]:
+    """Build the CP-SAT scheduling model and return model + metadata."""
     
     # Apply settings overrides (or use config defaults)
     MIN_SLOTS_LOCAL = min_slots_override if min_slots_override is not None else MIN_SLOTS
@@ -727,97 +1002,309 @@ def solve_schedule(
     
     
     # ============================================================================
-    # STEP 3: DEFINE COVERAGE REQUIREMENTS
-    # ============================================================================
-    
-    # Initialize demand dictionary: demand[role][day][time_slot]
-    # Value of 1 means "we need 1 person in this role at this time"
-    # Value of 0 means "no requirement for this role at this time"
-    demand = {
-        role: {                    # Dictionary (outer level)
-            day: [0] * len(T)      # Dictionary (middle level) -> List (inner level)
-            for day in days
-        } for role in roles
-    }
-    
-    if front_desk_enabled:
-        # front_desk coverage is CRITICAL - must be present at all times
-        for day in days:
-            for time_slot in T:
-                demand[FRONT_DESK_ROLE][day][time_slot] = 1
-    
-    # Note: Department roles have no fixed demand - they're assigned flexibly
-    # based on availability and the objective function
-    
-    
-    # ============================================================================
-    # STEP 4 & STEP 5: QUALIFICATIONS AND AVAILABILITY
+    # STEP 3–5: QUALIFICATIONS AND AVAILABILITY
     # ============================================================================
     # Qualifications and availability are loaded from the staff CSV input.
 
     # ============================================================================
-    # STEP 6: CREATE DECISION VARIABLES
+    # STEP 6–10: BUILD SLIMMED VARIABLES AND HARD CONSTRAINTS
     # ============================================================================
-    
-    # Boolean variable: Is employee 'e' working on day 'd' during time slot 't'?
-    # work[e,d,t] = 1 means "yes", 0 means "no"
-    work = {
-        (e, d, t): model.new_bool_var(f"work[{e},{d},{t}]") 
-        for e in employees 
-        for d in days 
-        for t in T
+    # Track forced-assignment metadata first so we can prune dead/unworkable slots
+    # without ever dropping a forced slot.
+    forced_employee_days: Set[tuple[str, str]] = {(e, d) for (e, d, t, r) in forced_assignments}
+
+    emp_day_slots: dict[tuple[str, str], set[int]] = defaultdict(set)
+    forced_roles_by_emp_day: dict[tuple[str, str], set[str]] = defaultdict(set)
+    forced_slots_by_emp_day_role: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+    forced_roles_at_slot: dict[tuple[str, str, int], set[str]] = defaultdict(set)
+    day_has_forced_fd: dict[str, bool] = {d: False for d in days}
+
+    for (emp, day, slot, role) in forced_assignments:
+        emp_day_slots[(emp, day)].add(slot)
+        forced_roles_by_emp_day[(emp, day)].add(role)
+        forced_slots_by_emp_day_role[(emp, day, role)].add(slot)
+        forced_roles_at_slot[(emp, day, slot)].add(role)
+        if role == FRONT_DESK_ROLE:
+            day_has_forced_fd[day] = True
+
+    forced_slot_count: dict[tuple[str, str], int] = {
+        (emp, day): len(slots) for (emp, day), slots in emp_day_slots.items()
     }
-    
-    # Boolean variable: Does employee 'e' START their shift at time slot 't' on day 'd'?
-    # Used to enforce continuous shift blocks
-    start = {
-        (e, d, t): model.new_bool_var(f"start[{e},{d},{t}]") 
-        for e in employees 
-        for d in days 
-        for t in T
-    }
-    
-    # Boolean variable: Does employee 'e' END their shift at time slot 't' on day 'd'?
-    # Used to enforce continuous shift blocks
-    end = {
-        (e, d, t): model.new_bool_var(f"end[{e},{d},{t}]") 
-        for e in employees 
-        for d in days 
-        for t in T
-    }
-    
-    # Boolean variables to track front desk assignment transitions (ensures contiguous front desk duty)
-    frontdesk_allowed_slots = (
-        {
-            (e, d, t)
-            for e in employees
-            for d in days
-            for t in T
-            if FRONT_DESK_ROLE in qual[e] or (e, d, t, FRONT_DESK_ROLE) in forced_assignments
-        }
-        if front_desk_enabled
-        else set()
-    )
-    frontdesk_employees = {e for (e, _, _) in frontdesk_allowed_slots}
-    frontdesk_start = {
-        (e, d, t): model.new_bool_var(f"frontdesk_start[{e},{d},{t}]")
-        for (e, d, t) in frontdesk_allowed_slots
-    }
-    frontdesk_end = {
-        (e, d, t): model.new_bool_var(f"frontdesk_end[{e},{d},{t}]")
-        for (e, d, t) in frontdesk_allowed_slots
-    }
-    
-    # Boolean variable: Is employee 'e' assigned to role 'r' on day 'd' at time 't'?
-    # Only create this variable if the employee is qualified for the role
-    assign = {
-        (e, d, t, r): model.new_bool_var(f"assign[{e},{d},{t},{r}]")
-        for e in employees 
-        for d in days 
-        for t in T 
-        for r in roles 
-        if r in qual[e] or (e, d, t, r) in forced_assignments  # Include forced assignments even if not normally qualified
-    }
+
+    forced_employee_days_with_gaps: Set[tuple[str, str]] = set()
+    for (emp, day), slots in emp_day_slots.items():
+        sorted_slots = sorted(slots)
+        if any(sorted_slots[i + 1] - sorted_slots[i] > 1 for i in range(len(sorted_slots) - 1)):
+            forced_employee_days_with_gaps.add((emp, day))
+
+    forced_roles: Set[str] = {r for (_, _, _, r) in forced_assignments}
+    all_roles_including_forced = list(set(roles) | forced_roles)
+
+    # Precompute slots where at least one employee can cover front desk (Constraint 9.3
+    # prevents any department work at slots with zero possible front-desk coverage).
+    fd_possible_slots: dict[tuple[str, int], bool] = {}
+    if front_desk_enabled:
+        for d in days:
+            for t in T:
+                fd_possible_slots[(d, t)] = any(
+                    (FRONT_DESK_ROLE in qual[e] and not (e in unavailable and d in unavailable[e] and t in unavailable[e][d]))
+                    or (e, d, t, FRONT_DESK_ROLE) in forced_assignments
+                    for e in employees
+                )
+
+    # Precompute feasible contiguous runs per (e, d) and per (e, d, r)
+    work_runs: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    work_slots: dict[tuple[str, str], list[int]] = {}
+    role_runs: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
+    role_slots: dict[tuple[str, str, str], list[int]] = {}
+    role_slot_sets: dict[tuple[str, str, str], set[int]] = {}
+    min_shift_slots_ed: dict[tuple[str, str], int] = {}
+    max_shift_slots_ed: dict[tuple[str, str], int] = {}
+    min_role_slots_edr: dict[tuple[str, str, str], int] = {}
+
+    for e in employees:
+        is_favored = e.lower() in favored_employees_normalized
+        standard_max = FAVORED_MAX_SLOTS_LOCAL if is_favored else MAX_SLOTS_LOCAL
+        standard_min = max(
+            1,
+            _minimum_shift_slots(
+                is_favored=is_favored,
+                enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
+                standard_min_slots=MIN_SLOTS_LOCAL,
+                favored_min_slots=FAVORED_MIN_SLOTS_LOCAL,
+            ),
+        )
+        for d in days:
+            has_forced_day = (e, d) in forced_employee_days
+            needs_split = (e, d) in forced_employee_days_with_gaps
+            forced_slots_ed = emp_day_slots.get((e, d), set())
+            max_slots_today = max(standard_max, forced_slot_count.get((e, d), 0))
+            min_slots_today = 1 if has_forced_day else standard_min
+            min_shift_slots_ed[(e, d)] = min_slots_today
+            max_shift_slots_ed[(e, d)] = max_slots_today
+
+            candidate_roles = [r for r in all_roles_including_forced if r in qual[e] or r in forced_roles_by_emp_day[(e, d)]]
+            for r in candidate_roles:
+                has_forced_r = bool(forced_slots_by_emp_day_role.get((e, d, r)))
+                if r == FRONT_DESK_ROLE:
+                    if has_forced_r or day_has_forced_fd[d]:
+                        min_role_slots_edr[(e, d, r)] = 1
+                    else:
+                        min_fd = FAVORED_MIN_SLOTS_LOCAL if is_favored else MIN_FRONT_DESK_SLOTS
+                        min_role_slots_edr[(e, d, r)] = max(1, FAVORED_MIN_SLOTS_LOCAL, min_fd)
+                else:
+                    if has_forced_r:
+                        min_role_slots_edr[(e, d, r)] = 1
+                    elif enforce_min_dept_block:
+                        min_dept = _minimum_department_block_slots(
+                            is_favored=is_favored,
+                            enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
+                            standard_min_slots=MIN_SLOTS_LOCAL,
+                            favored_min_slots=FAVORED_MIN_SLOTS_LOCAL,
+                        )
+                        min_role_slots_edr[(e, d, r)] = max(1, FAVORED_MIN_SLOTS_LOCAL, min_dept)
+                    else:
+                        min_role_slots_edr[(e, d, r)] = max(1, FAVORED_MIN_SLOTS_LOCAL)
+
+            if (not has_forced_day and max_slots_today < min_slots_today) or not candidate_roles:
+                work_runs[(e, d)] = []
+                work_slots[(e, d)] = []
+                continue
+
+            unavail_set = set(unavailable.get(e, {}).get(d, ()))
+            work_cand: set[int] = set()
+            for t in T:
+                if t in forced_slots_ed:
+                    work_cand.add(t)
+                elif t not in unavail_set and qual[e] and (not front_desk_enabled or fd_possible_slots[(d, t)]):
+                    work_cand.add(t)
+
+            # Fixed-point run pruning between work runs and role runs
+            cur_work_runs: list[tuple[int, int]] = []
+            cur_role_runs: dict[str, list[tuple[int, int]]] = {}
+            while True:
+                raw_runs = _contiguous_runs(sorted(work_cand))
+                if not has_forced_day:
+                    cur_work_runs = [(a, b) for (a, b) in raw_runs if b - a + 1 >= min_slots_today]
+                elif not needs_split:
+                    f_min = min(forced_slots_ed)
+                    f_max = max(forced_slots_ed)
+                    cur_work_runs = []
+                    for a, b in raw_runs:
+                        if a <= f_min and f_max <= b:
+                            lo = max(a, f_max - max_slots_today + 1)
+                            hi = min(b, f_min + max_slots_today - 1)
+                            cur_work_runs.append((min(lo, f_min), max(hi, f_max)))
+                else:
+                    cur_work_runs = raw_runs
+
+                cur_work_set = {t for a, b in cur_work_runs for t in range(a, b + 1)}
+                cur_role_runs = {}
+                covered_by_role: set[int] = set(forced_slots_ed)
+                for r in candidate_roles:
+                    f_r = forced_slots_by_emp_day_role.get((e, d, r), set())
+                    l_r = min_role_slots_edr[(e, d, r)]
+                    r_cand = [
+                        t
+                        for t in sorted(cur_work_set)
+                        if (t in f_r) or (r in qual[e] and not forced_roles_at_slot.get((e, d, t)))
+                    ]
+                    r_raw_runs = _contiguous_runs(r_cand)
+                    if not f_r:
+                        if max_slots_today < l_r:
+                            r_kept: list[tuple[int, int]] = []
+                        else:
+                            r_kept = [(a, b) for (a, b) in r_raw_runs if b - a + 1 >= l_r]
+                    else:
+                        f_r_min = min(f_r)
+                        f_r_max = max(f_r)
+                        r_kept = []
+                        for a, b in r_raw_runs:
+                            if any(a <= fs <= b for fs in f_r):
+                                if a <= f_r_min and f_r_max <= b and (f_r_max - f_r_min + 1) <= max_slots_today:
+                                    lo = max(a, f_r_max - max_slots_today + 1)
+                                    hi = min(b, f_r_min + max_slots_today - 1)
+                                    r_kept.append((min(lo, f_r_min), max(hi, f_r_max)))
+                                else:
+                                    r_kept.append((a, b))
+                    if r_kept:
+                        cur_role_runs[r] = r_kept
+                        for a, b in r_kept:
+                            covered_by_role.update(range(a, b + 1))
+
+                next_work_cand = cur_work_set & covered_by_role
+                if next_work_cand == work_cand:
+                    break
+                work_cand = next_work_cand
+
+            work_runs[(e, d)] = cur_work_runs
+            work_slots[(e, d)] = [t for a, b in cur_work_runs for t in range(a, b + 1)]
+            for r, r_kept in cur_role_runs.items():
+                role_runs[(e, d, r)] = r_kept
+                r_list = [t for a, b in r_kept for t in range(a, b + 1)]
+                role_slots[(e, d, r)] = r_list
+                role_slot_sets[(e, d, r)] = set(r_list)
+
+    # Create decision variables only on feasible slots and reuse work vars for single-role slots
+    work: dict[tuple[str, str, int], cp_model.IntVar] = {}
+    assign: dict[tuple[str, str, int, str], cp_model.IntVar] = {}
+    works_today: dict[tuple[str, str], cp_model.IntVar | int] = {}
+    role_active: dict[tuple[str, str, str], cp_model.IntVar | int] = {}
+
+    for e in employees:
+        for d in days:
+            slots_ed = work_slots[(e, d)]
+            if not slots_ed:
+                works_today[(e, d)] = 0
+                continue
+
+            has_forced_day = (e, d) in forced_employee_days
+            needs_split = (e, d) in forced_employee_days_with_gaps
+            max_slots_today = max_shift_slots_ed[(e, d)]
+            min_slots_today = min_shift_slots_ed[(e, d)]
+            active_roles_ed = [r for r in all_roles_including_forced if (e, d, r) in role_runs]
+
+            if len(active_roles_ed) == 1 and not needs_split:
+                r0 = active_roles_ed[0]
+                l_eff = max(min_slots_today, min_role_slots_edr[(e, d, r0)])
+                day_work_vars = _create_run_slot_vars(
+                    model,
+                    work_runs[(e, d)],
+                    min_len=l_eff,
+                    max_blocks=1,
+                    name_fn=lambda t, _e=e, _d=d: f"work[{_e},{_d},{t}]",
+                )
+                for t, v in day_work_vars.items():
+                    work[(e, d, t)] = v
+                    assign[(e, d, t, r0)] = v
+                w_day = _add_contiguous_block_constraints(
+                    model,
+                    day_work_vars,
+                    work_runs[(e, d)],
+                    min_len=l_eff,
+                    max_len=max_slots_today,
+                    max_blocks=1,
+                    prefix=f"shift[{e},{d}]",
+                    forced_active=has_forced_day,
+                )
+                works_today[(e, d)] = w_day
+                role_active[(e, d, r0)] = w_day
+            else:
+                effective_max_shifts = 2 if needs_split else 1
+                day_work_vars = _create_run_slot_vars(
+                    model,
+                    work_runs[(e, d)],
+                    min_len=min_slots_today,
+                    max_blocks=effective_max_shifts,
+                    name_fn=lambda t, _e=e, _d=d: f"work[{_e},{_d},{t}]",
+                )
+                for t, v in day_work_vars.items():
+                    work[(e, d, t)] = v
+                w_day = _add_contiguous_block_constraints(
+                    model,
+                    day_work_vars,
+                    work_runs[(e, d)],
+                    min_len=min_slots_today,
+                    max_len=max_slots_today,
+                    max_blocks=effective_max_shifts,
+                    prefix=f"shift[{e},{d}]",
+                    forced_active=has_forced_day,
+                )
+                works_today[(e, d)] = w_day
+
+                for r in active_roles_ed:
+                    r_slot_vars = _create_run_slot_vars(
+                        model,
+                        role_runs[(e, d, r)],
+                        min_len=min_role_slots_edr[(e, d, r)],
+                        max_blocks=1,
+                        name_fn=lambda t, _e=e, _d=d, _r=r: f"assign[{_e},{_d},{t},{_r}]",
+                    )
+                    for t, av in r_slot_vars.items():
+                        assign[(e, d, t, r)] = av
+                    has_forced_r = bool(forced_slots_by_emp_day_role.get((e, d, r)))
+                    role_active[(e, d, r)] = _add_contiguous_block_constraints(
+                        model,
+                        r_slot_vars,
+                        role_runs[(e, d, r)],
+                        min_len=min_role_slots_edr[(e, d, r)],
+                        max_len=max_slots_today,
+                        max_blocks=1,
+                        prefix=f"role[{e},{d},{r}]",
+                        forced_active=has_forced_r,
+                    )
+
+                seen_slot_links: set[tuple[int, ...]] = set()
+                for t in slots_ed:
+                    roles_here = [r for r in active_roles_ed if t in role_slot_sets[(e, d, r)]]
+                    w_var = day_work_vars[t]
+                    if len(roles_here) == 1:
+                        a_var = assign[(e, d, t, roles_here[0])]
+                        sig = (id(w_var), id(a_var))
+                        if sig not in seen_slot_links:
+                            seen_slot_links.add(sig)
+                            model.add(a_var == w_var)
+                    elif len(roles_here) >= 2:
+                        slot_assign_vars = [assign[(e, d, t, r)] for r in roles_here]
+                        sig = (id(w_var), *(id(av) for av in slot_assign_vars))
+                        if sig not in seen_slot_links:
+                            seen_slot_links.add(sig)
+                            # Exactly one of {not working, assign_r1, ..., assign_rk} is true
+                            model.add_exactly_one([w_var.Not(), *slot_assign_vars])
+                    else:
+                        model.add(w_var == 0)
+
+                # Tighten coupling between role_active and works_today
+                ra_list = [role_active[(e, d, r)] for r in active_roles_ed]
+                if not isinstance(w_day, int):
+                    for ra in ra_list:
+                        if not isinstance(ra, int):
+                            model.add_implication(ra, w_day)
+                    model.add(sum(ra_list) >= w_day)
+                model.add(
+                    sum(min_role_slots_edr[(e, d, r)] * role_active[(e, d, r)] for r in active_roles_ed)
+                    <= max_slots_today * w_day
+                )
 
     # Enforce timeset requests: lock work/assignment to 1 for requested slots
     for (e, d, t, r) in forced_assignments:
@@ -830,456 +1317,138 @@ def solve_schedule(
                 f"  The role '{r}' may not be configured correctly.\n"
                 f"  Fix: Make sure at least one employee is qualified for '{r}' in the Staff tab."
             )
-        # Check for conflict with availability constraints
         if e in unavailable and d in unavailable[e] and t in unavailable[e][d]:
             print(f"  WARNING: Timeset conflict - {e} has {r} timeset at {d} slot {t}, but marked unavailable!")
-        model.add(work[e, d, t] == 1)
-        model.add(assign[(e, d, t, r)] == 1)
+            model.add(work[(e, d, t)] == 0)
+        model.add(work[(e, d, t)] == 1)
+        if assign[(e, d, t, r)] is not work[(e, d, t)]:
+            model.add(assign[(e, d, t, r)] == 1)
         print(f"  Forced: {e} must work {r} on {d} slot {t} ({SLOT_NAMES[t]})")
 
-    # Track which (employee, day) pairs have forced assignments - these are exempt from min shift constraints
-    forced_employee_days: Set[tuple[str, str]] = {(e, d) for (e, d, t, r) in forced_assignments}
-
-    # Track which (employee, day) pairs have GAPS in their timesets (need split shifts)
-    # A gap exists if the forced slots are not contiguous
-    from collections import defaultdict
-    emp_day_slots = defaultdict(set)
-    for (emp, day, slot, role) in forced_assignments:
-        emp_day_slots[(emp, day)].add(slot)
-
-    # Track forced slot count per employee-day (for adjusting max constraint)
-    forced_slot_count: dict[tuple[str, str], int] = {
-        (emp, day): len(slots) for (emp, day), slots in emp_day_slots.items()
-    }
-
-    forced_employee_days_with_gaps: Set[tuple[str, str]] = set()
-    for (emp, day), slots in emp_day_slots.items():
-        sorted_slots = sorted(slots)
-        # Check for gaps: if any consecutive slots differ by more than 1, there's a gap
-        has_gap = any(sorted_slots[i+1] - sorted_slots[i] > 1 for i in range(len(sorted_slots)-1))
-        if has_gap:
-            forced_employee_days_with_gaps.add((emp, day))
-
-    # Collect any roles from forced assignments that might not be in the standard roles list
-    forced_roles: Set[str] = {r for (_, _, _, r) in forced_assignments}
-    all_roles_including_forced = list(set(roles) | forced_roles)
-
-
     # ============================================================================
-    # STEP 7: ADD SHIFT CONTIGUITY CONSTRAINTS
+    # STEP 7B: WEEKLY AVAILABILITY DIAGNOSTICS (bounds enforced in Step 11)
     # ============================================================================
-    # Default: one continuous block per day (no split shifts).
-    # Split shifts are ONLY allowed when timesets create gaps (non-contiguous forced slots).
-
-    for e in employees:
-        is_favored = e.lower() in favored_employees_normalized
-        for d in days:
-            # Allow split shifts ONLY when timesets create gaps (non-contiguous forced slots)
-            # No one else gets split shifts - not even favored employees
-            needs_split_shift = (e, d) in forced_employee_days_with_gaps
-            effective_max_shifts = 2 if needs_split_shift else 1
-
-            # Constraint 7.1: Limit shift starts per day
-            # Default: one shift start (continuous block)
-            # Exception: Days with timeset gaps allow 2 starts (timesets create multiple blocks)
-            model.add(sum(start[e, d, t] for t in T) <= effective_max_shifts)
-
-            # Constraint 7.2: Matching number of shift ends per day
-            model.add(sum(end[e, d, t] for t in T) <= effective_max_shifts)
-            
-            # Constraint 7.2b: Number of starts must equal number of ends
-            # This ensures if someone starts, they must end (and vice versa)
-            model.add(sum(start[e, d, t] for t in T) == sum(end[e, d, t] for t in T))
-            
-            # Constraint 7.3: First time slot boundary
-            # If working at time 0, that must be the start (no previous slot exists)
-            model.add(work[e, d, 0] == start[e, d, 0])
-            
-            # Constraint 7.4: Internal time slot transitions
-            # This is the KEY constraint for continuous blocks
-            # For each time slot after the first:
-            #   - If work changes from 0→1, we started (start=1, end(prev)=0)
-            #   - If work changes from 1→0, we ended (start=0, end(prev)=1)
-            #   - If work stays same, no transition (start=0, end(prev)=0)
-            for t in T[1:]:
-                model.add(
-                    work[e, d, t] - work[e, d, t-1] == start[e, d, t] - end[e, d, t-1]
-                )
-            
-            # Constraint 7.5: Last time slot boundary
-            # If working in the last slot, that must be the end (no next slot exists)
-            model.add(end[e, d, T[-1]] == work[e, d, T[-1]])
-            
-            # Calculate total slots worked this day
-            total_slots_today = sum(work[e, d, t] for t in T)
-            
-            # Constraint 7.6 & 7.7: HARD minimum shift length constraint
-            # Non-favored: 4 slots (2 hours). Favored: 2 slots (1 hour).
-            
-            # CRITICAL HARD CONSTRAINT: Enforce minimum shift length
-            # We cannot use a simple indicator variable because it creates weak implications
-            # Instead, we use a direct constraint: total_slots must be EITHER 0 OR >= MIN_SLOTS
-            # 
-            # Create boolean: is employee working today?
-            works_today = model.new_bool_var(f"works_today[{e},{d}]")
-            
-            # Force works_today to be 1 if and only if total_slots_today > 0
-            # This creates a tight bidirectional link
-            model.add(total_slots_today >= 1).only_enforce_if(works_today)
-            model.add(total_slots_today == 0).only_enforce_if(works_today.Not())
-            
-            # Check if this employee/day has a forced assignment (timeset)
-            # If so, exempt from minimum shift constraints - the user explicitly wants this shift length
-            has_forced_assignment = (e, d) in forced_employee_days
-
-            # HARD CONSTRAINT: If working (works_today=1), MUST meet min slots by favor status
-            # EXCEPTION: Days with forced assignments (timesets) are exempt from minimum
-            if not has_forced_assignment:
-                min_slots_today = _minimum_shift_slots(
-                    is_favored=is_favored,
-                    enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
-                    standard_min_slots=MIN_SLOTS_LOCAL,
-                    favored_min_slots=FAVORED_MIN_SLOTS_LOCAL,
-                )
-                model.add(total_slots_today >= min_slots_today).only_enforce_if(works_today)
-
-            # HARD CONSTRAINT: If not working (works_today=0), total must be exactly 0
-            model.add(total_slots_today == 0).only_enforce_if(works_today.Not())
-
-            # Maximum shift length
-            # If timesets force more slots than the standard max, use the forced count as the minimum max
-            standard_max = FAVORED_MAX_SLOTS_LOCAL if is_favored else MAX_SLOTS_LOCAL
-            forced_slots = forced_slot_count.get((e, d), 0)
-            max_slots_today = max(standard_max, forced_slots)
-
-            model.add(total_slots_today <= max_slots_today)
-
-            # Block tiny shifts UNLESS this day has a forced assignment.
-            # Non-favored staff need 2 hours minimum; favored staff still need at least 1 hour.
-            if not has_forced_assignment:
-                minimum_shift_slots = _minimum_shift_slots(
-                    is_favored=is_favored,
-                    enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
-                    standard_min_slots=MIN_SLOTS_LOCAL,
-                    favored_min_slots=FAVORED_MIN_SLOTS_LOCAL,
-                )
-                for disallowed_slots in range(1, minimum_shift_slots):
-                    model.add(total_slots_today != disallowed_slots)
-    
-    
-    # ============================================================================
-    # STEP 7B: ADD WEEKLY HOUR LIMIT CONSTRAINTS
-    # ============================================================================
-    # Limit total hours per employee per week (prevents overwork)
-    # Two levels: individual personal maximum preferences AND a universal weekly cap
     availability_slots = {
         e: len(days) * len(T) - sum(len(unavailable.get(e, {}).get(d, [])) for d in days)
         for e in employees
     }
-    
     for e in employees:
-        # Sum up all SLOTS worked across the entire week
-        total_weekly_slots = sum(
-            work[e, d, t] 
-            for d in days 
-            for t in T
-        )
-        
-        # Individual personal preference limit (customized per employee)
         max_weekly_hours = weekly_hour_limits.get(e, DEFAULT_WEEKLY_MAX_HOURS_LOCAL)
-        max_weekly_slots = hours_to_slots(max_weekly_hours)
-        model.add(total_weekly_slots <= max_weekly_slots)
-        
-        # Universal maximum (applies to everyone)
-        universal_max_slots = hours_to_slots(UNIVERSAL_WEEKLY_HOUR_CAP_LOCAL)
-        model.add(total_weekly_slots <= universal_max_slots)
-        
         print(f"   └─ {e}: max {max_weekly_hours} hours/week (universal limit: {UNIVERSAL_WEEKLY_HOUR_CAP_LOCAL}h)")
-    
-    
-    # ============================================================================
-    # STEP 8: ADD AVAILABILITY CONSTRAINTS
-    # ============================================================================
-    # Employees cannot work during times they've marked as unavailable
-    
-    for e in employees:
-        for d in days:
-            # Check if this employee has any unavailability
-            if e in unavailable and d in unavailable[e]:
-                # Force work variable to 0 for each unavailable time slot
-                for t in unavailable[e][d]:
-                    if t in T:  # Validate it's a valid time slot
-                        model.add(work[e, d, t] == 0)
-    
-    
-    # ============================================================================
-    # STEP 9: ADD ROLE ASSIGNMENT CONSTRAINTS
-    # ============================================================================
-    
-    for e in employees:
-        for d in days:
-            for t in T:
-                # Get roles this employee has assignment variables for at this slot
-                employee_roles_at_slot = [r for r in all_roles_including_forced if (e, d, t, r) in assign]
-
-                # Constraint 9.1: Can't do two roles simultaneously
-                # An employee can be assigned to at most one role at a time
-                if len(employee_roles_at_slot) > 1:
-                    # Only add constraint if employee has multiple role options
-                    model.add(sum(assign[(e, d, t, r)] for r in employee_roles_at_slot) <= 1)
-
-                # Constraint 9.2: Must be working to be assigned a role
-                # If assigned to a role, the employee must be working that slot
-                for r in employee_roles_at_slot:
-                    model.add(assign[(e, d, t, r)] <= work[e, d, t])
-
-                # Constraint 9.2b: CRITICAL REVERSE CONSTRAINT
-                # If working, MUST be assigned to exactly one role
-                # This ensures work[e,d,t]=1 implies they have a role assignment
-                if employee_roles_at_slot:
-                    model.add(sum(assign[(e, d, t, r)] for r in employee_roles_at_slot) == work[e, d, t])
-                else:
-                    # No roles available for this employee at this slot - they can't work here
-                    model.add(work[e, d, t] == 0)
-                
-                if front_desk_enabled:
-                    # Constraint 9.3: CRITICAL - Non-front desk roles need front desk supervision
-                    # Any departmental assignment can ONLY happen when at least one front_desk is present
-                    # This prevents scenarios where only departmental work is happening unsupervised
-                    for r in department_roles:
-                        if (e, d, t, r) in assign:
-                            model.add(
-                                sum(assign.get((emp, d, t, FRONT_DESK_ROLE), 0) for emp in employees) >= 1
-                            ).only_enforce_if(assign[(e, d, t, r)])
 
     # ============================================================================
-    # STEP 9B: FRONT DESK ASSIGNMENT CONTIGUITY
+    # STEP 9D: CROSS-DEPARTMENT SPLIT RESTRICTION
     # ============================================================================
-    # Prevent employees from toggling in and out of front desk duty within the same shift
-
-    if front_desk_enabled:
-        for e in employees:
-            if all((e, d, t, FRONT_DESK_ROLE) not in assign for d in days for t in T):
-                continue
-            for d in days:
-                fd_starts = [frontdesk_start.get((e, d, t), 0) for t in T]
-                fd_ends = [frontdesk_end.get((e, d, t), 0) for t in T]
-                model.add(sum(fd_starts) <= 1)
-                model.add(sum(fd_ends) <= 1)
-                model.add(sum(fd_starts) == sum(fd_ends))
-                
-                assign_fd_0 = assign.get((e, d, 0, FRONT_DESK_ROLE), 0)
-                model.add(assign_fd_0 == frontdesk_start.get((e, d, 0), 0))
-                
-                for t in T[1:]:
-                    assign_curr = assign.get((e, d, t, FRONT_DESK_ROLE), 0)
-                    assign_prev = assign.get((e, d, t-1, FRONT_DESK_ROLE), 0)
-                    model.add(
-                        assign_curr - assign_prev == frontdesk_start.get((e, d, t), 0) - frontdesk_end.get((e, d, t-1), 0)
-                    )
-                
-                model.add(frontdesk_end.get((e, d, T[-1]), 0) == assign.get((e, d, T[-1], FRONT_DESK_ROLE), 0))
-                
-                total_front_desk_slots = sum(assign.get((e, d, t, FRONT_DESK_ROLE), 0) for t in T)
-                is_favored = e.lower() in favored_employees_normalized
-
-                has_forced_fd_assignment = any(
-                    r == FRONT_DESK_ROLE
-                    for (emp, day, slot, r) in forced_assignments
-                    if emp == e and day == d
-                )
-
-                day_has_any_forced_fd = any(
-                    r == FRONT_DESK_ROLE
-                    for (emp, day_check, slot, r) in forced_assignments
-                    if day_check == d
-                )
-
-                min_front_desk_slots = FAVORED_MIN_SLOTS_LOCAL if is_favored else MIN_FRONT_DESK_SLOTS
-                if not has_forced_fd_assignment and not day_has_any_forced_fd:
-                    for disallowed_slots in range(1, min_front_desk_slots):
-                        model.add(total_front_desk_slots != disallowed_slots)
-    
-    
-    # ============================================================================
-    # STEP 9C: MINIMUM ROLE DURATION CONSTRAINT (ALL ROLES)
-    # ============================================================================
-    # Prevent employees from doing any role for less than 1 hour (2 slots)
-    # Example: Can't do front_desk 8am-10am, then marketing 10am-10:30am
-    # If you switch to a role, you must do it for at least 1 hour continuously
-    
-    # Create role start/end tracking variables for ALL roles
-    role_start = {
-        (e, d, t, r): model.new_bool_var(f"role_start[{e},{d},{t},{r}]")
-        for e in employees
-        for d in days
-        for t in T
-        for r in all_roles_including_forced
-        if (e, d, t, r) in assign
-    }
-    role_end = {
-        (e, d, t, r): model.new_bool_var(f"role_end[{e},{d},{t},{r}]")
-        for e in employees
-        for d in days
-        for t in T
-        for r in all_roles_including_forced
-        if (e, d, t, r) in assign
-    }
-
-    for e in employees:
-        for d in days:
-            for r in all_roles_including_forced:
-                has_role_slots = any((e, d, t, r) in assign for t in T)
-                if not has_role_slots:
-                    continue
-
-                # Enforce contiguous role assignment (can't toggle in and out of a role)
-                # At most one start and one end per role per day
-                model.add(sum(role_start.get((e, d, t, r), 0) for t in T) <= 1)
-                model.add(sum(role_end.get((e, d, t, r), 0) for t in T) <= 1)
-                model.add(
-                    sum(role_start.get((e, d, t, r), 0) for t in T) == 
-                    sum(role_end.get((e, d, t, r), 0) for t in T)
-                )
-                
-                # First slot boundary - find the FIRST slot with an assign variable
-                first_slot_with_assign = None
-                for t in T:
-                    if (e, d, t, r) in assign:
-                        first_slot_with_assign = t
-                        break
-
-                if first_slot_with_assign is not None:
-                    # The first slot with an assign variable is a start if the assignment is 1
-                    model.add(assign[(e, d, first_slot_with_assign, r)] == role_start.get((e, d, first_slot_with_assign, r), 0))
-
-                # Internal transitions
-                for t in T[1:]:
-                    if (e, d, t, r) in assign and (e, d, t-1, r) in assign:
-                        model.add(
-                            assign[(e, d, t, r)] - assign[(e, d, t-1, r)] == 
-                            role_start[(e, d, t, r)] - role_end[(e, d, t-1, r)]
-                        )
-                
-                # Last slot boundary
-                if (e, d, T[-1], r) in assign:
-                    model.add(role_end.get((e, d, T[-1], r), 0) == assign[(e, d, T[-1], r)])
-                
-                # HARD CONSTRAINT: Minimum 1 hour per role assignment
-                total_role_slots = sum(assign.get((e, d, t, r), 0) for t in T)
-
-                # Check if employee has forced assignment for this role on this day (via timeset)
-                has_forced_role_assignment = any(
-                    forced_role == r
-                    for (emp, day, slot, forced_role) in forced_assignments
-                    if emp == e and day == d
-                )
-
-                # Check if ANY employee has forced FD on this day (affects FD minimums for all)
-                day_has_any_forced_fd_for_step9c = any(
-                    forced_role == FRONT_DESK_ROLE
-                    for (emp, day_check, slot, forced_role) in forced_assignments
-                    if day_check == d
-                )
-
-                # Forbid role blocks shorter than 1 hour for any role.
-                # EXCEPTION 1: Days with forced role assignments are exempt
-                # EXCEPTION 2: For front_desk, also exempt if ANY forced FD exists on this day
-                #              (forced FD can block adjacent slots, making normal minimums impossible)
-                fd_day_exempt = (r == FRONT_DESK_ROLE and day_has_any_forced_fd_for_step9c)
-                if not has_forced_role_assignment and not fd_day_exempt:
-                    for disallowed_slots in range(1, FAVORED_MIN_SLOTS_LOCAL):
-                        model.add(total_role_slots != disallowed_slots)
-
-                # CONDITIONAL: Enforce 2-hour minimum for non-FD departments (when toggle ON)
-                # Non-favored employees: each non-FD department block must be >= 2 hours.
-                # EXCEPTION: Days with forced role assignments are exempt (timesets override minimums)
-                if enforce_min_dept_block:
-                    is_favored = e.lower() in favored_employees_normalized
-                    if r != FRONT_DESK_ROLE and not has_forced_role_assignment:
-                        minimum_dept_block_slots = _minimum_department_block_slots(
-                            is_favored=is_favored,
-                            enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
-                            standard_min_slots=MIN_SLOTS_LOCAL,
-                            favored_min_slots=FAVORED_MIN_SLOTS_LOCAL,
-                        )
-                        for disallowed_slots in range(FAVORED_MIN_SLOTS_LOCAL, minimum_dept_block_slots):
-                            model.add(total_role_slots != disallowed_slots)
-    
-    # ============================================================================
-    # STEP 9D: CROSS-DEPARTMENT SPLIT RESTRICTION (EXPERIMENTAL)
-    # ============================================================================
-    # Forbid 2-hour shifts split 1h+1h across two non-Front-Desk departments
-    # This applies to EVERYONE including favored employees
-    # A 4-slot shift cannot have exactly 2 slots in one non-FD dept and 2 in another
-    
+    # Forbid 2-hour shifts split 1h+1h across two non-Front-Desk departments.
+    # Only emit variables when an employee-day can actually hit MIN_SLOTS_LOCAL
+    # AND at least two non-FD departments can actually take value FAVORED_MIN_SLOTS_LOCAL.
     if enforce_min_dept_block:
         for e in employees:
             for d in days:
-                # Track which non-FD departments have exactly 1 hour assigned.
+                slots_ed = work_slots[(e, d)]
+                if FAVORED_MIN_SLOTS_LOCAL > 0:
+                    forced_cnt = forced_slot_count.get((e, d), 0)
+                    can_hit_min_shift = (
+                        len(slots_ed) >= MIN_SLOTS_LOCAL
+                        and max_shift_slots_ed[(e, d)] >= MIN_SLOTS_LOCAL
+                        and min_shift_slots_ed[(e, d)] <= MIN_SLOTS_LOCAL
+                        and forced_cnt <= MIN_SLOTS_LOCAL
+                    )
+                    if not can_hit_min_shift:
+                        continue
+                    candidate_depts = [
+                        r
+                        for r in department_roles
+                        if (e, d, r) in role_slots
+                        and len(role_slots[(e, d, r)]) >= FAVORED_MIN_SLOTS_LOCAL
+                        and min_role_slots_edr[(e, d, r)] <= FAVORED_MIN_SLOTS_LOCAL
+                        and len(forced_slots_by_emp_day_role.get((e, d, r), ())) <= FAVORED_MIN_SLOTS_LOCAL
+                    ]
+                    if len(candidate_depts) < 2:
+                        continue
+                else:
+                    candidate_depts = list(department_roles)
+
                 has_one_hour_block = {}
-                for r in department_roles:
-                    total_r = sum(assign.get((e, d, t, r), 0) for t in T)
+                for r in candidate_depts:
+                    total_r = sum(assign[(e, d, t, r)] for t in role_slots.get((e, d, r), ()))
                     has_one_hour = model.new_bool_var(f"has_one_hour_block[{e},{d},{r}]")
                     model.add(total_r == FAVORED_MIN_SLOTS_LOCAL).only_enforce_if(has_one_hour)
                     model.add(total_r != FAVORED_MIN_SLOTS_LOCAL).only_enforce_if(has_one_hour.Not())
                     has_one_hour_block[r] = has_one_hour
-                
-                # Count departments with exactly one hour assigned.
-                num_with_2 = sum(has_one_hour_block.values())
-                
-                # Total shift length
-                total_shift = sum(work[e, d, t] for t in T)
-                
-                # If a 2-hour shift exists, it can't be split into two separate 1-hour blocks.
-                is_4_slot_shift = model.new_bool_var(f"is_min_shift[{e},{d}]")
-                model.add(total_shift == MIN_SLOTS_LOCAL).only_enforce_if(is_4_slot_shift)
-                model.add(total_shift != MIN_SLOTS_LOCAL).only_enforce_if(is_4_slot_shift.Not())
-                
-                model.add(num_with_2 <= 1).only_enforce_if(is_4_slot_shift)
-    
-    
+
+                num_with_one_hour = sum(has_one_hour_block.values())
+                total_shift = sum(work[(e, d, t)] for t in slots_ed)
+                is_min_shift = model.new_bool_var(f"is_min_shift[{e},{d}]")
+                model.add(total_shift == MIN_SLOTS_LOCAL).only_enforce_if(is_min_shift)
+                model.add(total_shift != MIN_SLOTS_LOCAL).only_enforce_if(is_min_shift.Not())
+                model.add(num_with_one_hour <= 1).only_enforce_if(is_min_shift)
+
     # ============================================================================
-    # STEP 10: ADD COVERAGE REQUIREMENTS
+    # STEP 10: FRONT DESK COVERAGE AND SUPERVISION (Constraint 9.3 + Step 10)
     # ============================================================================
-    # Ensure minimum staffing levels are met for each role
-    
     front_desk_coverage_score = 0
+    has_front_desk_dt: dict[tuple[str, int], cp_model.IntVar | int] = {}
     if front_desk_enabled:
         for d in days:
             for t in T:
-                has_front_desk = model.new_bool_var(f"has_front_desk[{d},{t}]")
-                num_front_desk = sum(assign.get((e, d, t, FRONT_DESK_ROLE), 0) for e in employees)
-                
-                model.add(num_front_desk >= 1).only_enforce_if(has_front_desk)
-                model.add(num_front_desk == 0).only_enforce_if(has_front_desk.Not())
-                front_desk_coverage_score += FRONT_DESK_COVERAGE_WEIGHT_LOCAL * has_front_desk
-                model.add(num_front_desk <= 1)
-            
-            # NOTE: Department roles CAN have multiple people working at the same time
-            # We removed the hard cap - instead we'll use soft constraints in the objective
-            # to encourage spreading people out throughout the week
+                fd_vars = [
+                    assign[(e, d, t, FRONT_DESK_ROLE)]
+                    for e in employees
+                    if (e, d, t, FRONT_DESK_ROLE) in assign
+                ]
+                if not fd_vars:
+                    has_fd: cp_model.IntVar | int = 0
+                elif len(fd_vars) == 1:
+                    has_fd = fd_vars[0]
+                else:
+                    has_fd = model.new_bool_var(f"has_front_desk[{d},{t}]")
+                    # Enforces sum(fd_vars) <= 1 AND has_fd == sum(fd_vars)
+                    model.add_exactly_one([has_fd.Not(), *fd_vars])
+                has_front_desk_dt[(d, t)] = has_fd
+                front_desk_coverage_score += FRONT_DESK_COVERAGE_WEIGHT_LOCAL * has_fd
+
+                # Supervision (Constraint 9.3): nobody can work in any role unless front desk is covered.
+                # Equivalent to work[e, d, t] <= has_fd for every workable employee at (d, t).
+                fd_var_ids = {id(v) for v in fd_vars}
+                for e in employees:
+                    w_var = work.get((e, d, t))
+                    if w_var is None:
+                        continue
+                    if isinstance(has_fd, int):
+                        # has_fd == 0
+                        model.add(w_var == 0)
+                    elif id(w_var) not in fd_var_ids:
+                        model.add_implication(w_var, has_fd)
     
     
     # ============================================================================
     # STEP 11: DEFINE THE OBJECTIVE FUNCTION
     # ============================================================================
     # What we're trying to optimize (maximize in this case)
-    
+
     # Count total departmental assignments across all employees, days, and times
     department_assignments = {
         role: sum(
-            assign.get((e, d, t, role), 0)
+            assign[(e, d, t, role)]
             for e in employees
             for d in days
-            for t in T
+            for t in role_slots.get((e, d, role), ())
         )
         for role in department_roles
     }
-    front_desk_slots_by_employee = {
-        e: sum(assign.get((e, d, t, FRONT_DESK_ROLE), 0) for d in days for t in T)
-        for e in employees
-    } if front_desk_enabled else {e: 0 for e in employees}
+    front_desk_slots_by_employee = (
+        {
+            e: sum(
+                assign[(e, d, t, FRONT_DESK_ROLE)]
+                for d in days
+                for t in role_slots.get((e, d, FRONT_DESK_ROLE), ())
+            )
+            for e in employees
+        }
+        if front_desk_enabled
+        else {e: 0 for e in employees}
+    )
     dual_front_desk_slots = {
         role: sum(
             front_desk_slots_by_employee[e]
@@ -1292,6 +1461,7 @@ def solve_schedule(
         role: 2 * department_assignments[role] + dual_front_desk_slots[role]
         for role in department_roles
     }
+
     favored_department_bonus = 0
     favored_fd_bonus = 0
     for role in department_roles:
@@ -1305,25 +1475,26 @@ def solve_schedule(
             )
         if front_desk_enabled and role in favored_fd_departments_normalized:
             mult = favored_fd_departments_normalized[role].multiplier
-            # Bonus for each front desk slot filled by members of this department
-            fd_slots = sum(assign.get((e, d, t, FRONT_DESK_ROLE), 0) for e in employees if role in qual[e] for d in days for t in T)
+            fd_slots = sum(
+                front_desk_slots_by_employee[e]
+                for e in employees
+                if role in qual[e]
+            )
             favored_fd_bonus += mult * FAVORED_FRONT_DESK_DEPT_BONUS_LOCAL * fd_slots
-    
+
     # Bonus for favored employee-department assignments
     favored_emp_dept_bonus = 0
     for fed in validated_favored_emp_depts:
         emp = fed.employee
         dept = fed.department
         mult = fed.multiplier if fed.multiplier else 1.0
-        # Bonus for each slot this employee works in their preferred department
         slots_in_dept = sum(
-            assign.get((emp, d, t, dept), 0) 
-            for d in days 
-            for t in T 
-            if (emp, d, t, dept) in assign
+            assign[(emp, d, t, dept)]
+            for d in days
+            for t in role_slots.get((emp, d, dept), ())
         )
         favored_emp_dept_bonus += int(mult * FAVORED_EMPLOYEE_DEPT_BONUS_LOCAL) * slots_in_dept
-    
+
     total_department_units = sum(department_effective_units.values())
     department_max_units = {
         role: int(round(department_max_hours[role] * DEPARTMENT_UNITS_PER_HOUR))
@@ -1336,7 +1507,7 @@ def solve_schedule(
         if role in department_roles:
             forced_dept_slots[role] = forced_dept_slots.get(role, 0) + 1
     for role, forced_slots in forced_dept_slots.items():
-        forced_units = 2 * forced_slots  # department_effective_units = 2 * assignments
+        forced_units = 2 * forced_slots
         max_units = department_max_units.get(role, 0)
         max_hours = department_max_hours.get(role, 0)
         forced_hours = slots_to_hours(forced_slots)
@@ -1345,35 +1516,101 @@ def solve_schedule(
 
     for role in department_roles:
         model.add(department_effective_units[role] <= department_max_units[role])
-    
-    # Calculate "spread" metric for each department: count how many time slots have at least 1 worker
-    # This encourages distribution throughout the day rather than clustering
+
+    # Department spread (slots with >= 1 worker) and collaborative hours (slots with >= 2 workers)
+    # Combined per (role, d, t) to share variables and tighten LP relaxation.
     department_spread_score = 0
+    collaborative_hours_score = 0
     for role in department_roles:
-        for d in days:
-            for t in T:
-                has_role = model.new_bool_var(f"has_{role}[{d},{t}]")
-                num_role = sum(assign.get((e, d, t, role), 0) for e in employees)
-                
-                model.add(num_role >= 1).only_enforce_if(has_role)
-                model.add(num_role == 0).only_enforce_if(has_role.Not())
-                
-                department_spread_score += has_role
-    
-    # Encourage each department to appear across multiple days
+        collab_min_slots = (
+            hours_to_slots(COLLABORATION_MINIMUM_HOURS_LOCAL[role])
+            if role in COLLABORATION_MINIMUM_HOURS_LOCAL
+            else 0
+        )
+        need_collab = collab_min_slots > 0 and objective_weights.collaborative_hours != 0
+        need_spread = objective_weights.department_spread != 0
+        collab_slot_vars: list[cp_model.IntVar] = []
+
+        if need_spread or need_collab:
+            for d in days:
+                for t in T:
+                    role_vars = [
+                        assign[(e, d, t, role)]
+                        for e in employees
+                        if (e, d, t, role) in assign
+                    ]
+                    k = len(role_vars)
+                    if k == 0:
+                        continue
+                    if k == 1:
+                        if need_spread:
+                            department_spread_score += role_vars[0]
+                        continue
+                    if k == 2 and need_collab:
+                        # Exact identity for 2 bools: (a OR b) = a + b - (a AND b)
+                        a, b = role_vars
+                        has_collab = model.new_bool_var(f"collab_{role}[{d},{t}]")
+                        model.add_implication(has_collab, a)
+                        model.add_implication(has_collab, b)
+                        model.add_bool_or([has_collab, a.Not(), b.Not()])
+                        collab_slot_vars.append(has_collab)
+                        if need_spread:
+                            department_spread_score += a + b - has_collab
+                        continue
+
+                    # General case: k >= 2 (spread only) or k >= 3 (spread and/or collab)
+                    has_role = model.new_bool_var(f"has_{role}[{d},{t}]")
+                    model.add_bool_or([*role_vars, has_role.Not()])
+                    for v in role_vars:
+                        model.add_implication(v, has_role)
+                    if need_spread:
+                        department_spread_score += has_role
+
+                    if need_collab:
+                        has_collab = model.new_bool_var(f"collab_{role}[{d},{t}]")
+                        model.add_implication(has_collab, has_role)
+                        model.add(has_role + has_collab <= sum(role_vars))
+                        if objective_weights.collaborative_hours < 0:
+                            model.add(sum(role_vars) <= 1).only_enforce_if(has_collab.Not())
+                        collab_slot_vars.append(has_collab)
+
+        if need_collab:
+            under_cap = min(200, collab_min_slots) if objective_weights.collaborative_hours >= 0 else 200
+            under_collab = model.new_int_var(0, under_cap, f"under_collab[{role}]")
+            model.add(sum(collab_slot_vars) + under_collab >= collab_min_slots)
+            collaborative_hours_score -= under_collab
+
+    # Encourage each department to appear across multiple days (using role_active indicators)
     department_day_coverage_score = 0
-    for role in department_roles:
-        for d in days:
-            has_role_day = model.new_bool_var(f"has_{role}[{d}]")
-            total_role_day = sum(assign.get((e, d, t, role), 0) for e in employees for t in T)
-            model.add(total_role_day >= 1).only_enforce_if(has_role_day)
-            model.add(total_role_day == 0).only_enforce_if(has_role_day.Not())
-            department_day_coverage_score += has_role_day
+    if objective_weights.department_day_coverage != 0:
+        for role in department_roles:
+            for d in days:
+                day_role_actives = [
+                    role_active[(e, d, role)]
+                    for e in employees
+                    if (e, d, role) in role_active
+                ]
+                if not day_role_actives:
+                    continue
+                if any(isinstance(ra, int) and ra == 1 for ra in day_role_actives):
+                    department_day_coverage_score += 1
+                elif len(day_role_actives) == 1:
+                    department_day_coverage_score += day_role_actives[0]
+                else:
+                    has_role_day = model.new_bool_var(f"has_{role}[{d}]")
+                    model.add_bool_or([*day_role_actives, has_role_day.Not()])
+                    for ra in day_role_actives:
+                        model.add_implication(ra, has_role_day)
+                    department_day_coverage_score += has_role_day
 
     # Encourage departments to hit target weekly hours (soft constraint)
     department_target_score = 0
     department_large_deviation_penalty = 0
     threshold_units = int(round(department_hour_threshold * DEPARTMENT_UNITS_PER_HOUR))
+    dept_penalties_nonneg = (
+        objective_weights.department_target >= 0
+        and DEPARTMENT_LARGE_DEVIATION_PENALTY_LOCAL >= 0
+    )
 
     for role in department_roles:
         target_hours = department_hour_targets.get(role)
@@ -1385,8 +1622,15 @@ def solve_schedule(
         target_units = int(round(adjusted_target_hours * DEPARTMENT_UNITS_PER_HOUR))
         total_role_units = department_effective_units[role]
 
-        over = model.new_int_var(0, 400, f"department_over[{role}]")
-        under = model.new_int_var(0, 400, f"department_under[{role}]")
+        if dept_penalties_nonneg:
+            max_over = min(400, max(0, department_max_units[role] - target_units))
+            max_under = min(400, max(0, target_units))
+        else:
+            max_over = 400
+            max_under = 400
+
+        over: cp_model.IntVar | int = model.new_int_var(0, max_over, f"department_over[{role}]") if max_over > 0 else 0
+        under: cp_model.IntVar | int = model.new_int_var(0, max_under, f"department_under[{role}]") if max_under > 0 else 0
         model.add(total_role_units == target_units + over - under)
 
         favor_mult = (
@@ -1397,31 +1641,40 @@ def solve_schedule(
         department_target_score -= favor_mult * (over + under)
 
         if threshold_units > 0:
-            large_over = model.new_bool_var(f"department_large_over[{role}]")
-            large_under = model.new_bool_var(f"department_large_under[{role}]")
+            if max_over < threshold_units:
+                large_over: cp_model.IntVar | int = 0
+            else:
+                large_over = model.new_bool_var(f"department_large_over[{role}]")
+                model.add(over >= threshold_units * large_over)
+                model.add(over <= (threshold_units - 1) + (max_over - threshold_units + 1) * large_over)
 
-            model.add(over >= threshold_units).only_enforce_if(large_over)
-            model.add(over < threshold_units).only_enforce_if(large_over.Not())
-
-            model.add(under >= threshold_units).only_enforce_if(large_under)
-            model.add(under < threshold_units).only_enforce_if(large_under.Not())
+            if max_under < threshold_units:
+                large_under: cp_model.IntVar | int = 0
+            else:
+                large_under = model.new_bool_var(f"department_large_under[{role}]")
+                model.add(under >= threshold_units * large_under)
+                model.add(under <= (threshold_units - 1) + (max_under - threshold_units + 1) * large_under)
 
             department_large_deviation_penalty -= favor_mult * DEPARTMENT_LARGE_DEVIATION_PENALTY_LOCAL * (large_over + large_under)
-    
-    # Calculate target hours encouragement (SOFT constraint via objective)
-    # We want to encourage employees to work close to their target hours
-    # This is NOT a hard constraint - solver will try to get close but won't fail if impossible
-    # We'll create penalty variables for being over/under target
-    # IMPORTANT: Apply graduated weights based on year - upperclassmen get stronger adherence
-    # This counterbalances the front desk preference that favors underclassmen
+
+    # Employee weekly hour limits, target adherence, and large deviation penalties
     target_adherence_score = 0
-    large_deviation_penalty = 0  # Steep penalty for being 2+ hours off target
-    
+    large_deviation_penalty = 0
+    emp_penalties_nonneg = (
+        objective_weights.target_adherence >= 0
+        and EMPLOYEE_LARGE_DEVIATION_PENALTY_LOCAL >= 0
+    )
+
+    total_forced_dept_slots = sum(
+        1 for (emp, day, slot, role) in forced_assignments
+        if role != FRONT_DESK_ROLE
+    )
+    num_fd_qualified = max(1, sum(1 for emp in employees if FRONT_DESK_ROLE in qual[emp]))
+
     for e in employees:
-        # Calculate total slots worked by this employee across the week
-        total_slots = sum(work[e, d, t] for d in days for t in T)
-        
-        # Get this employee's target (in hours, convert to slots)
+        emp_work_vars = [work[(e, d, t)] for d in days for t in work_slots[(e, d)]]
+        total_slots = sum(emp_work_vars)
+
         target_hours = target_weekly_hours.get(e, DEFAULT_TARGET_HOURS_LOCAL)
         target_slots = hours_to_slots(target_hours)
         delta_slots = hours_to_slots(TARGET_HARD_DELTA_HOURS_LOCAL)
@@ -1433,147 +1686,118 @@ def solve_schedule(
         feasible_upper = min(upper_bound, max_weekly_slots, universal_max_slots)
         feasible_lower = min(lower_bound, availability_slots.get(e, lower_bound), feasible_upper)
 
-        # When timesets are active, they consume coverage capacity and may make
-        # it impossible for FD-qualified employees to meet their hour targets
-        # while also providing required FD coverage. Relax the lower bound.
         if forced_assignments and feasible_lower > 0 and front_desk_enabled:
-            # Count total forced department slots that need FD coverage
-            total_forced_dept_slots = sum(
-                1 for (emp, day, slot, role) in forced_assignments
-                if role != FRONT_DESK_ROLE
-            )
-
-            # Count FD-qualified employees
-            fd_qualified_employees = [emp for emp in employees if FRONT_DESK_ROLE in qual[emp]]
-            num_fd_qualified = max(1, len(fd_qualified_employees))
-
-            # FD-qualified employees bear the burden of covering timeset FD requirements
-            # Their lower bound should be reduced by approximately their share of FD coverage
             is_fd_qualified = FRONT_DESK_ROLE in qual[e]
-
-            if total_forced_dept_slots >= hours_to_slots(2):  # At least 2 hours of forced dept work
-                # Heavy timeset load creates significant FD coverage demand
-                # which constrains the entire system. Reduce lower bounds accordingly.
-                if total_forced_dept_slots >= hours_to_slots(15):  # Very heavy load (15+ hours of dept work)
-                    # Drop ALL lower bounds to 0 - let soft constraints guide scheduling
+            if total_forced_dept_slots >= hours_to_slots(2):
+                if total_forced_dept_slots >= hours_to_slots(15):
                     reduction = feasible_lower
                 elif is_fd_qualified:
-                    # FD-qualified employees bear the coverage burden
-                    if total_forced_dept_slots >= hours_to_slots(10):  # Heavy load (10+ hours)
-                        reduction = max(0, feasible_lower - hours_to_slots(1))  # Keep 1 hour minimum
+                    if total_forced_dept_slots >= hours_to_slots(10):
+                        reduction = max(0, feasible_lower - hours_to_slots(1))
                     else:
                         fd_burden = total_forced_dept_slots // num_fd_qualified
                         reduction = min(feasible_lower, fd_burden)
                 else:
-                    # Non-FD employees: moderate reduction
                     if total_forced_dept_slots >= hours_to_slots(10):
                         reduction = feasible_lower // 2
                     else:
                         reduction = min(feasible_lower, total_forced_dept_slots // hours_to_slots(5))
-
                 feasible_lower = max(0, feasible_lower - reduction)
 
         model.add(total_slots >= feasible_lower)
         model.add(total_slots <= feasible_upper)
-        
-        # Create variables to track deviation from target
-        over_target = model.new_int_var(0, 100, f"over_target[{e}]")
-        under_target = model.new_int_var(0, 100, f"under_target[{e}]")
-        
-        # Deviation equation: total_slots = target_slots + over_target - under_target
+
+        # Tighten weekly bounds directly onto daily active-day indicators
+        active_day_terms = [d for d in days if work_slots[(e, d)]]
+        if active_day_terms:
+            model.add(
+                sum(min_shift_slots_ed[(e, d)] * works_today[(e, d)] for d in active_day_terms)
+                <= feasible_upper
+            )
+            if feasible_lower > 0:
+                model.add(
+                    sum(
+                        min(max_shift_slots_ed[(e, d)], len(work_slots[(e, d)])) * works_today[(e, d)]
+                        for d in active_day_terms
+                    )
+                    >= feasible_lower
+                )
+
+        if emp_penalties_nonneg:
+            max_over_e = min(100, max(0, feasible_upper - target_slots))
+            max_under_e = min(100, max(0, target_slots - feasible_lower))
+        else:
+            max_over_e = 100
+            max_under_e = 100
+
+        over_target: cp_model.IntVar | int = model.new_int_var(0, max_over_e, f"over_target[{e}]") if max_over_e > 0 else 0
+        under_target: cp_model.IntVar | int = model.new_int_var(0, max_under_e, f"under_target[{e}]") if max_under_e > 0 else 0
         model.add(total_slots == target_slots + over_target - under_target)
-        
-        # Graduated weighting based on year:
-        # Seniors and juniors get higher weight to ensure they hit their hours
-        # even if it means putting them at front desk (overriding the underclassmen preference)
+
         year = employee_year.get(e, 2)
         year_multiplier = YEAR_TARGET_MULTIPLIERS_LOCAL.get(year, 1.0)
-        # Use favored employee multiplier if set, with base FAVOR_TARGET_MULTIPLIER
         emp_lower = e.lower()
-        favored_multiplier = (FAVOR_TARGET_MULTIPLIER_LOCAL * favored_employees_normalized.get(emp_lower, 0)) if emp_lower in favored_employees_normalized else 1.0
-        
-        # Penalize deviation with graduated weight
-        # Upperclassmen deviations are penalized more heavily
-        target_adherence_score -= favored_multiplier * year_multiplier * (over_target + under_target)
-        
-        # STEEP PENALTY for large deviations (2+ hours = 4+ slots off target)
-        # This applies to EVERYONE regardless of year
-        # Create indicator variables for "large deviation"
-        large_over = model.new_bool_var(f"large_over[{e}]")
-        large_under = model.new_bool_var(f"large_under[{e}]")
-        
-        # Large over = more than threshold slots (default 4 -> 2 hours)
-        model.add(over_target >= LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL).only_enforce_if(large_over)
-        model.add(over_target < LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL).only_enforce_if(large_over.Not())
-        
-        # Large under = more than threshold slots under target
-        model.add(under_target >= LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL).only_enforce_if(large_under)
-        model.add(under_target < LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL).only_enforce_if(large_under.Not())
-        
-        # Apply MASSIVE penalty for large deviations
-        large_deviation_penalty -= (
-            favored_multiplier * EMPLOYEE_LARGE_DEVIATION_PENALTY_LOCAL * (large_over + large_under)
+        favored_multiplier = (
+            FAVOR_TARGET_MULTIPLIER_LOCAL * favored_employees_normalized.get(emp_lower, 0)
+            if emp_lower in favored_employees_normalized
+            else 1.0
         )
-    
-    # Calculate shift length preference (encourage longer shifts)
-    # Prefer fewer, longer shifts (e.g., three 4-hour shifts) over many short shifts (e.g., five 2-hour shifts)
-    # We do this by rewarding the total hours worked while penalizing the number of shifts
+        target_adherence_score -= favored_multiplier * year_multiplier * (over_target + under_target)
+
+        thresh = LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL
+        if thresh <= 0:
+            large_over_e: cp_model.IntVar | int = 1
+            large_under_e: cp_model.IntVar | int = 1
+        else:
+            if max_over_e < thresh:
+                large_over_e = 0
+            else:
+                large_over_e = model.new_bool_var(f"large_over[{e}]")
+                model.add(over_target >= thresh * large_over_e)
+                model.add(over_target <= (thresh - 1) + (max_over_e - thresh + 1) * large_over_e)
+
+            if max_under_e < thresh:
+                large_under_e = 0
+            else:
+                large_under_e = model.new_bool_var(f"large_under[{e}]")
+                model.add(under_target >= thresh * large_under_e)
+                model.add(under_target <= (thresh - 1) + (max_under_e - thresh + 1) * large_under_e)
+
+        large_deviation_penalty -= (
+            favored_multiplier * EMPLOYEE_LARGE_DEVIATION_PENALTY_LOCAL * (large_over_e + large_under_e)
+        )
+
+    # Shift length preference (reuses works_today; eliminates abs/enforced vars when max <= preferred)
     shift_length_bonus = 0
-    
     for e in employees:
+        standard_max = FAVORED_MAX_SLOTS_LOCAL if e.lower() in favored_employees_normalized else MAX_SLOTS_LOCAL
+        preferred_slots = _preferred_shift_slots(standard_max)
         for d in days:
-            # Count if employee works at all this day (this is a "shift day")
-            works_this_day = model.new_bool_var(f"works_this_day[{e},{d}]")
-            day_slots = sum(work[e, d, t] for t in T)
-            
-            # Link indicator: works_this_day = 1 if day_slots > 0
-            model.add(day_slots >= 1).only_enforce_if(works_this_day)
-            model.add(day_slots == 0).only_enforce_if(works_this_day.Not())
-            
-            standard_max = FAVORED_MAX_SLOTS_LOCAL if e.lower() in favored_employees_normalized else MAX_SLOTS_LOCAL
-            preferred_slots = _preferred_shift_slots(standard_max)
-            length_delta = model.new_int_var(-len(T), len(T), f"shift_length_delta[{e},{d}]")
-            length_distance = model.new_int_var(0, len(T), f"shift_length_distance[{e},{d}]")
-            active_length_distance = model.new_int_var(0, len(T), f"active_shift_length_distance[{e},{d}]")
+            slots_ed = work_slots[(e, d)]
+            if not slots_ed:
+                continue
+            w_day = works_today[(e, d)]
+            day_slots = sum(work[(e, d, t)] for t in slots_ed)
+            max_possible_day = min(max_shift_slots_ed[(e, d)], len(slots_ed))
 
-            model.add(length_delta == day_slots - preferred_slots)
-            model.add_abs_equality(length_distance, length_delta)
-            model.add(active_length_distance == length_distance).only_enforce_if(works_this_day)
-            model.add(active_length_distance == 0).only_enforce_if(works_this_day.Not())
+            if max_possible_day <= preferred_slots:
+                # Exact identity when day_slots <= preferred_slots:
+                # day_slots - COST*w_day - (preferred_slots*w_day - day_slots)
+                shift_length_bonus += 2 * day_slots - (SHIFT_LENGTH_DAILY_COST + preferred_slots) * w_day
+            else:
+                max_dist = max(preferred_slots, max_possible_day - preferred_slots)
+                active_length_distance = model.new_int_var(0, max_dist, f"active_shift_length_distance[{e},{d}]")
+                model.add_abs_equality(active_length_distance, day_slots - preferred_slots * w_day)
+                shift_length_bonus += day_slots - SHIFT_LENGTH_DAILY_COST * w_day - active_length_distance
 
-            # Reward worked slots, penalize each worked day, and softly prefer shifts near 4 hours.
-            shift_length_bonus += day_slots
-            shift_length_bonus -= SHIFT_LENGTH_DAILY_COST * works_this_day
-            shift_length_bonus -= active_length_distance
-    
-    # Calculate underclassmen front desk preference (SOFT preference)
-    # Prefer to put freshmen and sophomores at front desk over juniors and seniors
-    # This is NOT a hard constraint - just a gentle nudge when solver has options
-    # Scoring: Higher year = penalty for front desk assignment
-    # Freshman (1): -1 penalty = prefer them most
-    # Sophomore (2): -2 penalty = still good
-    # Junior (3): -3 penalty = prefer to avoid
-    # Senior (4): -4 penalty = prefer to avoid most
+    # Underclassmen front desk preference
     underclassmen_preference_score = 0
     if front_desk_enabled:
         for e in employees:
             year = employee_year.get(e, 2)
-            for d in days:
-                for t in T:
-                    if (e, d, t, FRONT_DESK_ROLE) in assign:
-                        underclassmen_preference_score -= year * assign[(e, d, t, FRONT_DESK_ROLE)]
-    
-    # ============================================================================
-    # DEPARTMENT SCARCITY PENALTY FOR FRONT DESK
-    # ============================================================================
-    # Prefer pulling people to front desk from departments with MORE qualified people
-    # (more options, more flexible scheduling) rather than departments with FEWER
-    # This protects scarce resources in small departments (Marketing=2, Employer Engagement=2)
-    # and lets bigger departments (Career Education=3, Events=3) contribute more to front desk
-    # 
-    # Scarcity score: Inverse of department size - smaller departments get higher penalty
-    # This takes precedence over seniority - spreading the wealth is the priority!
-    
+            underclassmen_preference_score -= year * front_desk_slots_by_employee[e]
+
+    # Department scarcity penalty for front desk
     department_scarcity_penalty = 0
     if front_desk_enabled:
         for e in employees:
@@ -1581,59 +1805,7 @@ def solve_schedule(
             if employee_departments:
                 min_dept_size = min(department_sizes[dept] for dept in employee_departments)
                 scarcity_factor = DEPARTMENT_SCARCITY_BASE_WEIGHT_LOCAL / min_dept_size
-                for d in days:
-                    for t in T:
-                        if (e, d, t, FRONT_DESK_ROLE) in assign:
-                            department_scarcity_penalty -= scarcity_factor * assign[(e, d, t, FRONT_DESK_ROLE)]
-    
-    # ============================================================================
-    # COLLABORATIVE HOURS TRACKING
-    # ============================================================================
-    # Track when multiple people work together in the same department (collaboration)
-    # We want to ENCOURAGE collaboration - it's good for teamwork and training!
-    # Note: Single 30-minute overlaps don't count - must be at least 1 hour together
-    
-    # Track collaborative slots per department
-    collaborative_slots = {}
-    for role in department_roles:
-        # Count slots where 2+ people work this role simultaneously
-        collab_slot_vars = []
-        for d in days:
-            for t in T:
-                # Count how many people are working this department role at this time
-                num_in_role = sum(assign.get((e, d, t, role), 0) for e in employees)
-                
-                # Create a boolean indicator: are there 2+ people in this role right now?
-                has_collaboration = model.new_bool_var(f"collab_{role}[{d},{t}]")
-                model.add(num_in_role >= 2).only_enforce_if(has_collaboration)
-                model.add(num_in_role <= 1).only_enforce_if(has_collaboration.Not())
-                
-                collab_slot_vars.append(has_collaboration)
-        
-        # Sum up total collaborative slots for this department
-        collaborative_slots[role] = sum(collab_slot_vars)
-    
-    # Calculate penalty for not meeting collaborative hour minimums
-    # This is a SOFT constraint - encourages collaboration but doesn't require it
-    collaborative_hours_score = 0
-    
-    for role in department_roles:
-        if role not in COLLABORATION_MINIMUM_HOURS_LOCAL:
-            continue
-        
-        min_slots = hours_to_slots(COLLABORATION_MINIMUM_HOURS_LOCAL[role])
-        
-        if min_slots == 0:
-            # No collaboration requirement for this department (e.g., data_systems with 1 person)
-            continue
-        
-        # Calculate how far we are from the minimum
-        under_collab = model.new_int_var(0, 200, f"under_collab[{role}]")
-        model.add(collaborative_slots[role] + under_collab >= min_slots)
-        
-        # Penalize being under the collaborative minimum
-        # Increased penalty to make collaboration a higher priority
-        collaborative_hours_score -= under_collab  # Will be multiplied by 200 in objective function
+                department_scarcity_penalty -= scarcity_factor * front_desk_slots_by_employee[e]
 
     # ============================================================================
     # TRAINING OVERLAP - Encourage paired trainees to work together in a department
@@ -1650,7 +1822,6 @@ def solve_schedule(
         available_overlap_slots = 0
         for d in days:
             for t in T:
-                # Check mutual availability and feasibility with min shift length
                 p1_feasible = t in workable_slots[person_one][d]
                 p2_feasible = t in workable_slots[person_two][d]
                 if not (p1_feasible and p2_feasible):
@@ -1658,171 +1829,139 @@ def solve_schedule(
                 if (person_one, d, t, dept) not in assign or (person_two, d, t, dept) not in assign:
                     continue
                 available_overlap_slots += 1
-                # Both trainees working the same department at the same time
                 overlap = model.new_bool_var(f"training_overlap[{idx},{d},{t}]")
                 assign_one = assign[(person_one, d, t, dept)]
                 assign_two = assign[(person_two, d, t, dept)]
-                model.add(overlap <= assign_one)
-                model.add(overlap <= assign_two)
-                model.add(overlap >= assign_one + assign_two - 1)
+                model.add_implication(overlap, assign_one)
+                model.add_implication(overlap, assign_two)
+                model.add_bool_or([overlap, assign_one.Not(), assign_two.Not()])
                 overlap_bools.append(overlap)
 
         total_overlap = sum(overlap_bools)
         if available_overlap_slots > 0:
             goal_slots = min(goal_slots, available_overlap_slots)
             training_available_overlap[idx] = available_overlap_slots
-            # Training overlap is purely soft - no hard constraint
-            # The bonus/penalty system will encourage overlap without making the model infeasible
         training_overlap_bonus += TRAINING_OVERLAP_BONUS_LOCAL * total_overlap
         max_week_slots = len(T) * len(days)
-        under = model.new_int_var(0, max_week_slots, f"training_under[{idx}]")
-        model.add(total_overlap + under >= goal_slots)
+        under_cap = min(max_week_slots, goal_slots) if TRAINING_OVERLAP_WEIGHT_LOCAL >= 0 else max_week_slots
+        under_tr = model.new_int_var(0, under_cap, f"training_under[{idx}]")
+        model.add(total_overlap + under_tr >= goal_slots)
 
-        training_overlap_penalty -= TRAINING_OVERLAP_WEIGHT_LOCAL * under
-    
+        training_overlap_penalty -= TRAINING_OVERLAP_WEIGHT_LOCAL * under_tr
+
     # ============================================================================
     # EQUALITY CONSTRAINTS - Equalize department hours between pairs of employees
     # ============================================================================
-    # Soft constraint: minimize the difference in department hours between two employees
     equality_penalty = 0
     for idx, eq in enumerate(validated_equality):
         dept = eq["department"]
         emp1 = eq["employee1"]
         emp2 = eq["employee2"]
-        
-        # Sum department slots for each employee across all days
-        emp1_dept_slots = []
-        emp2_dept_slots = []
+
+        emp1_dept_slots = [
+            assign[(emp1, d, t, dept)]
+            for d in days
+            for t in role_slots.get((emp1, d, dept), ())
+        ]
+        emp2_dept_slots = [
+            assign[(emp2, d, t, dept)]
+            for d in days
+            for t in role_slots.get((emp2, d, dept), ())
+        ]
+
+        max_possible_slots = max(len(emp1_dept_slots), len(emp2_dept_slots))
+        if max_possible_slots == 0:
+            continue
+        if not emp1_dept_slots:
+            equality_penalty -= EQUALITY_WEIGHT_LOCAL * sum(emp2_dept_slots)
+            continue
+        if not emp2_dept_slots:
+            equality_penalty -= EQUALITY_WEIGHT_LOCAL * sum(emp1_dept_slots)
+            continue
+
+        abs_diff = model.new_int_var(0, max_possible_slots, f"eq_abs_diff[{idx}]")
+        model.add_abs_equality(abs_diff, sum(emp1_dept_slots) - sum(emp2_dept_slots))
+        equality_penalty -= EQUALITY_WEIGHT_LOCAL * abs_diff
+
+    # ============================================================================
+    # OFFICE COVERAGE & SINGLE COVERAGE PENALTY
+    # ============================================================================
+    office_coverage_score = sum(work.values()) - (len(days) * len(T))
+    single_coverage_penalty = 0
+
+    if objective_weights.single_coverage != 0:
         for d in days:
             for t in T:
-                if (emp1, d, t, dept) in assign:
-                    emp1_dept_slots.append(assign[(emp1, d, t, dept)])
-                if (emp2, d, t, dept) in assign:
-                    emp2_dept_slots.append(assign[(emp2, d, t, dept)])
-        
-        if not emp1_dept_slots or not emp2_dept_slots:
-            # One or both employees have no possible assignments in this department
-            continue
-        
-        emp1_total = sum(emp1_dept_slots)
-        emp2_total = sum(emp2_dept_slots)
-        
-        # Create variable for difference (can be negative)
-        max_possible_slots = len(T) * len(days)
-        diff = model.new_int_var(-max_possible_slots, max_possible_slots, f"eq_diff[{idx}]")
-        model.add(diff == emp1_total - emp2_total)
-        
-        # Create variable for absolute value of difference
-        abs_diff = model.new_int_var(0, max_possible_slots, f"eq_abs_diff[{idx}]")
-        model.add_abs_equality(abs_diff, diff)
-        
-        # Penalize the absolute difference (soft constraint)
-        equality_penalty -= EQUALITY_WEIGHT_LOCAL * abs_diff
-    
-    # ============================================================================
-    # OFFICE COVERAGE - Encourage at least 2 people in office at all times
-    # ============================================================================
-    # Track how many people are working (in ANY role) at each time slot
-    # We want front desk (1 person) + at least 1 department worker = 2+ total
-    # CRITICAL: Having only 1 person (front desk alone) is risky - no backup if they get sick!
-    
-    office_coverage_score = 0
-    single_coverage_penalty = 0  # NEW: penalty for having only 1 person
-    
-    for d in days:
-        for t in T:
-            # Count total people working at this time slot (any role)
-            total_people = sum(assign.get((e, d, t, r), 0)
-                             for e in employees
-                             for r in all_roles_including_forced
-                             if (e, d, t, r) in assign)
-            
-            # Encourage having at least 2 people in the office
-            # Reward each person beyond 1 (so 2 people = +1 bonus, 3 people = +2 bonus, etc.)
-            office_coverage_score += total_people - 1
-            
-            # NEW: Heavy penalty if only 1 person in office (front desk alone - very risky!)
-            # Create a boolean variable for "only 1 person working"
-            only_one_person = model.new_bool_var(f"only_one_{d}_{t}")
-            
-            # If total_people == 1, then only_one_person = 1, otherwise 0
-            model.add(total_people == 1).only_enforce_if(only_one_person)
-            model.add(total_people != 1).only_enforce_if(only_one_person.Not())
-            
-            # Apply penalty for single coverage
-            single_coverage_penalty -= only_one_person  # Will be multiplied by weight in objective
-    
+                work_vars_dt = [work[(e, d, t)] for e in employees if (e, d, t) in work]
+                k = len(work_vars_dt)
+                if k == 0:
+                    continue
+                if k == 1:
+                    single_coverage_penalty -= work_vars_dt[0]
+                    continue
+
+                total_people = sum(work_vars_dt)
+                if front_desk_enabled:
+                    has_fd = has_front_desk_dt[(d, t)]
+                    if isinstance(has_fd, int) and has_fd == 0:
+                        continue
+                    only_one_person = model.new_bool_var(f"only_one_{d}_{t}")
+                    if not isinstance(has_fd, int):
+                        model.add_implication(only_one_person, has_fd)
+                    model.add(total_people >= 2 * has_fd - only_one_person)
+                    if objective_weights.single_coverage < 0:
+                        model.add(total_people <= 1).only_enforce_if(only_one_person)
+                    single_coverage_penalty -= only_one_person
+                else:
+                    is_zero = model.new_bool_var(f"zero_people_{d}_{t}")
+                    only_one_person = model.new_bool_var(f"only_one_{d}_{t}")
+                    at_least_two = model.new_bool_var(f"two_plus_{d}_{t}")
+                    model.add_exactly_one([is_zero, only_one_person, at_least_two])
+                    model.add(total_people >= only_one_person + 2 * at_least_two)
+                    model.add(total_people <= only_one_person + k * at_least_two)
+                    single_coverage_penalty -= only_one_person
+
     # ============================================================================
     # TIME OF DAY PREFERENCE - Very slight favor toward morning staffing
     # ============================================================================
-    # Slightly prefer having more people working in morning hours (8am-12pm)
-    # This is a VERY gentle nudge - only matters when everything else is equal
-    # Helps avoid scenarios where afternoons are understaffed relative to mornings
-    
-    morning_preference_score = 0
-    morning_slots = [t for t in T if t < hours_to_slots(4)]  # 8:00am-12:00pm
-    
-    for d in days:
-        for t in morning_slots:
-            # Count people working in morning time slots
-            morning_workers = sum(assign.get((e, d, t, r), 0)
-                                for e in employees
-                                for r in all_roles_including_forced
-                                if (e, d, t, r) in assign)
-            morning_preference_score += morning_workers
-    
+    morning_cutoff = hours_to_slots(4)  # 8:00am-12:00pm
+    morning_preference_score = sum(
+        v for (_, _, t), v in work.items() if t < morning_cutoff
+    )
+
     # ============================================================================
     # SHIFT TIME PREFERENCE - Per-employee, per-day morning/afternoon soft nudge
     # ============================================================================
-    # Allow users to specify soft preferences for when specific employees should work
-    # Morning = 8am-12pm, Afternoon = 12pm-5pm
-    # This is a gentle nudge - won't override hard constraints or availability
-    
     shift_time_pref_score = 0
-    
-    # Build a lookup for preferences: (employee_lower, day) -> 'morning' or 'afternoon'
     shift_pref_lookup: Dict[tuple, str] = {}
     employees_lower_lookup = {e.lower(): e for e in employees}
     day_lookup_lower = {d.lower(): d for d in days}
-    
+
     for pref in shift_time_preferences:
         emp_key = pref.employee.strip().lower()
         day_key = pref.day.strip().lower()
-        
-        # Skip if employee not found
         if emp_key not in employees_lower_lookup:
             continue
-        
-        # Normalize day name
         if day_key in day_lookup_lower:
             normalized_day = day_lookup_lower[day_key]
         elif day_key[:3] in [d.lower()[:3] for d in days]:
-            # Match by prefix (Mon, Tue, etc.)
             for d in days:
                 if d.lower().startswith(day_key[:3]):
                     normalized_day = d
                     break
         else:
             continue
-        
         employee_name = employees_lower_lookup[emp_key]
         shift_pref_lookup[(employee_name, normalized_day)] = pref.preference
-    
-    # Now calculate bonus for matching preferences
-    morning_time_slots = [t for t in T if t < hours_to_slots(4)]
-    afternoon_time_slots = [t for t in T if t >= hours_to_slots(4)]
-    
+
     for (emp, day), pref_type in shift_pref_lookup.items():
         if pref_type == 'morning':
-            preferred_slots = morning_time_slots
-        else:  # afternoon
-            preferred_slots = afternoon_time_slots
-        
-        # Add bonus for each slot worked in preferred time range
-        for t in preferred_slots:
-            if (emp, day, t) in work:
-                shift_time_pref_score += SHIFT_PREF_BONUS_WEIGHT_LOCAL * work[emp, day, t]
-    
+            pref_vars = [work[(emp, day, t)] for t in work_slots.get((emp, day), ()) if t < morning_cutoff]
+        else:
+            pref_vars = [work[(emp, day, t)] for t in work_slots.get((emp, day), ()) if t >= morning_cutoff]
+        if pref_vars:
+            shift_time_pref_score += SHIFT_PREF_BONUS_WEIGHT_LOCAL * sum(pref_vars)
+
     # ============================================================================
     # FAVORED HOURS BONUS - Encourage filling favored employees' available time
     # ============================================================================
@@ -1832,31 +1971,14 @@ def solve_schedule(
             emp_lower = e.lower()
             if emp_lower in favored_employees_normalized:
                 mult = favored_employees_normalized[emp_lower]
-                # Scale multiplier by 10 to preserve fractional precision (1.5 -> 15)
-                # OR-Tools requires integer coefficients
                 weight = int(mult * 10)
-                favored_hours_bonus += weight * sum(work[e, d, t] for d in days for t in T)
+                favored_hours_bonus += weight * sum(
+                    work[(e, d, t)] for d in days for t in work_slots[(e, d)]
+                )
 
     # Massive bonus for meeting explicit --timeset requests (paired with hard constraints)
     timeset_bonus = sum(TIMESET_BONUS_WEIGHT_LOCAL * assign[(e, d, t, r)] for (e, d, t, r) in forced_assignments)
 
-    # Objective: Maximize coverage with priorities:
-    # 1. Front desk coverage (weight 10000) - EXTREMELY HIGH PRIORITY - virtually guarantees coverage
-    # 2. Large deviation penalty (weight 1) - MASSIVE penalty for being 2+ hours off target (-5000 per person)
-    # 3. Department target hours (weight 1000) - DOUBLED to prioritize department hours
-    # 4. Collaborative hours (weight 200) - STRONGLY encourage collaboration
-    # 5. Office coverage (weight 150) - Encourage 2+ people in office at all times
-    # 5b. Single coverage penalty (weight 500) - HEAVILY discourage only 1 person in office (risky!)
-    # 6. Target adherence (weight 100) - STRONGLY encourage hitting target hours (graduated by year)
-    # 7. Department spread (weight 60) - Prefer departmental presence across many time slots
-    # 8. Department day coverage (weight 30) - Encourage each department to appear throughout the week
-    # 9. Shift length preference (weight 20) - Gently prefer longer shifts (reduced to allow flexibility)
-    # 10. Department scarcity penalty (weight 8) - Prefer pulling from richer departments to front desk
-    # 11. Underclassmen at front desk (weight 3) - Moderate preference for freshmen at front desk
-    # 12. Morning preference (weight 0.5) - VERY slight favor toward morning staffing (tiebreaker only)
-    # 13. Total department hours (weight 1) - Fill available departmental capacity
-    # Note: Front desk weight is 10x larger than before - will only be uncovered if IMPOSSIBLE
-    #       (i.e., no front-desk-qualified employee available at that time slot)
     model.maximize(
         front_desk_coverage_score +             # Massive weighting baked into coverage score itself
         large_deviation_penalty +               # MASSIVE penalty for 2+ hour deviations (-5000 per person)
@@ -1883,14 +2005,207 @@ def solve_schedule(
         training_overlap_bonus +
         equality_penalty
     )
-    
-    
+
+    return {
+        "model": model,
+        "employees": employees,
+        "days": days,
+        "T": T,
+        "roles": roles,
+        "department_roles": department_roles,
+        "all_roles_including_forced": all_roles_including_forced,
+        "qual": qual,
+        "work": work,
+        "assign": assign,
+        "work_slots": work_slots,
+        "work_runs": work_runs,
+        "role_slots": role_slots,
+        "role_runs": role_runs,
+        "works_today": works_today,
+        "role_active": role_active,
+        "weekly_hour_limits": weekly_hour_limits,
+        "target_weekly_hours": target_weekly_hours,
+        "unavailable": unavailable,
+        "ROLE_DISPLAY_NAMES": ROLE_DISPLAY_NAMES,
+        "department_hour_targets": department_hour_targets,
+        "department_max_hours": department_max_hours,
+        "primary_department_for_employee": primary_department_for_employee,
+        "front_desk_enabled": front_desk_enabled,
+        "forced_assignments": forced_assignments,
+        "forced_employee_days_with_gaps": forced_employee_days_with_gaps,
+        "timeset_details": timeset_details,
+        "front_desk_unavailable_slots": front_desk_unavailable_slots,
+        "training_available_overlap": training_available_overlap,
+        "validated_training": validated_training,
+        "TRAINING_MIN_SLOTS_LOCAL": TRAINING_MIN_SLOTS_LOCAL,
+    }
+
+
+def solve_schedule(
+    staff_csv: Path,
+    requirements_csv: Path,
+    output_path: Path,
+    solver_max_time: int = DEFAULT_SOLVER_MAX_TIME,
+    favored_employees: dict[str, float] | None = None,  # employee name -> multiplier
+    training_requests: List[TrainingRequest] | None = None,
+    favored_departments: dict[str, float] | None = None,
+    favored_frontdesk_departments: dict[str, float] | None = None,
+    timeset_requests: List[TimesetRequest] | None = None,
+    favored_employee_depts: List[FavoredEmployeeDepartment] | None = None,
+    shift_time_preferences: List["ShiftTimePreference"] | None = None,
+    equality_requests: List[EqualityRequest] | None = None,
+    show_progress: bool = False,
+    front_desk_enabled: bool = True,
+    enforce_min_dept_block: bool = True,
+    enforce_favored_two_hour_minimum: bool = True,
+    # Settings overrides (from UI Settings panel)
+    min_slots_override: int | None = None,
+    max_slots_override: int | None = None,
+    front_desk_weight_override: int | None = None,
+    dept_target_weight_override: int | None = None,
+    target_adherence_weight_override: int | None = None,
+    collab_weight_override: int | None = None,
+    shift_length_weight_override: int | None = None,
+    favor_emp_dept_weight_override: int | None = None,
+    dept_hour_threshold_override: int | None = None,
+    target_hard_delta_override: int | None = None,
+    weekly_hour_cap_override: float | None = None,
+    office_coverage_weight_override: int | None = None,
+    single_coverage_weight_override: int | None = None,
+    department_spread_weight_override: int | None = None,
+    department_day_coverage_weight_override: float | None = None,
+    shift_time_pref_weight_override: int | None = None,
+    favored_student_daily_max_hours_override: float | None = None,
+    favored_student_min_shift_hours_override: float | None = None,
+    favored_student_target_priority_override: float | None = None,
+    favored_student_fill_bonus_override: int | None = None,
+    underclassmen_front_desk_weight_override: float | None = None,
+    department_total_weight_override: float | None = None,
+    equality_weight_override: int | None = None,
+    travel_buffer_minutes_override: int | None = None,
+    default_weekly_max_hours_override: float | None = None,
+    default_target_hours_override: float | None = None,
+    training_min_hours_override: float | None = None,
+    training_overlap_target_percent_override: float | None = None,
+    training_overlap_weight_override: int | None = None,
+    training_overlap_bonus_override: int | None = None,
+    collaboration_min_career_education_hours_override: float | None = None,
+    collaboration_min_marketing_hours_override: float | None = None,
+    collaboration_min_employer_engagement_hours_override: float | None = None,
+    collaboration_min_events_hours_override: float | None = None,
+    collaboration_min_data_systems_hours_override: float | None = None,
+    favored_department_target_multiplier_override: float | None = None,
+    favored_department_focused_bonus_override: int | None = None,
+    favored_department_dual_penalty_override: int | None = None,
+    favored_frontdesk_dept_bonus_override: int | None = None,
+    timeset_bonus_weight_override: int | None = None,
+    department_scarcity_weight_override: int | None = None,
+    large_deviation_threshold_hours_override: float | None = None,
+    employee_large_deviation_penalty_override: int | None = None,
+    department_large_deviation_penalty_override: int | None = None,
+    year1_target_multiplier_override: float | None = None,
+    year2_target_multiplier_override: float | None = None,
+    year3_target_multiplier_override: float | None = None,
+    year4_target_multiplier_override: float | None = None,
+    num_workers: int | None = None,
+):
+    """Main function to build and solve the scheduling model"""
+    built = _build_scheduling_model(
+        staff_csv=staff_csv,
+        requirements_csv=requirements_csv,
+        favored_employees=favored_employees,
+        training_requests=training_requests,
+        favored_departments=favored_departments,
+        favored_frontdesk_departments=favored_frontdesk_departments,
+        timeset_requests=timeset_requests,
+        favored_employee_depts=favored_employee_depts,
+        shift_time_preferences=shift_time_preferences,
+        equality_requests=equality_requests,
+        front_desk_enabled=front_desk_enabled,
+        enforce_min_dept_block=enforce_min_dept_block,
+        enforce_favored_two_hour_minimum=enforce_favored_two_hour_minimum,
+        min_slots_override=min_slots_override,
+        max_slots_override=max_slots_override,
+        front_desk_weight_override=front_desk_weight_override,
+        dept_target_weight_override=dept_target_weight_override,
+        target_adherence_weight_override=target_adherence_weight_override,
+        collab_weight_override=collab_weight_override,
+        shift_length_weight_override=shift_length_weight_override,
+        favor_emp_dept_weight_override=favor_emp_dept_weight_override,
+        dept_hour_threshold_override=dept_hour_threshold_override,
+        target_hard_delta_override=target_hard_delta_override,
+        weekly_hour_cap_override=weekly_hour_cap_override,
+        office_coverage_weight_override=office_coverage_weight_override,
+        single_coverage_weight_override=single_coverage_weight_override,
+        department_spread_weight_override=department_spread_weight_override,
+        department_day_coverage_weight_override=department_day_coverage_weight_override,
+        shift_time_pref_weight_override=shift_time_pref_weight_override,
+        favored_student_daily_max_hours_override=favored_student_daily_max_hours_override,
+        favored_student_min_shift_hours_override=favored_student_min_shift_hours_override,
+        favored_student_target_priority_override=favored_student_target_priority_override,
+        favored_student_fill_bonus_override=favored_student_fill_bonus_override,
+        underclassmen_front_desk_weight_override=underclassmen_front_desk_weight_override,
+        department_total_weight_override=department_total_weight_override,
+        equality_weight_override=equality_weight_override,
+        travel_buffer_minutes_override=travel_buffer_minutes_override,
+        default_weekly_max_hours_override=default_weekly_max_hours_override,
+        default_target_hours_override=default_target_hours_override,
+        training_min_hours_override=training_min_hours_override,
+        training_overlap_target_percent_override=training_overlap_target_percent_override,
+        training_overlap_weight_override=training_overlap_weight_override,
+        training_overlap_bonus_override=training_overlap_bonus_override,
+        collaboration_min_career_education_hours_override=collaboration_min_career_education_hours_override,
+        collaboration_min_marketing_hours_override=collaboration_min_marketing_hours_override,
+        collaboration_min_employer_engagement_hours_override=collaboration_min_employer_engagement_hours_override,
+        collaboration_min_events_hours_override=collaboration_min_events_hours_override,
+        collaboration_min_data_systems_hours_override=collaboration_min_data_systems_hours_override,
+        favored_department_target_multiplier_override=favored_department_target_multiplier_override,
+        favored_department_focused_bonus_override=favored_department_focused_bonus_override,
+        favored_department_dual_penalty_override=favored_department_dual_penalty_override,
+        favored_frontdesk_dept_bonus_override=favored_frontdesk_dept_bonus_override,
+        timeset_bonus_weight_override=timeset_bonus_weight_override,
+        department_scarcity_weight_override=department_scarcity_weight_override,
+        large_deviation_threshold_hours_override=large_deviation_threshold_hours_override,
+        employee_large_deviation_penalty_override=employee_large_deviation_penalty_override,
+        department_large_deviation_penalty_override=department_large_deviation_penalty_override,
+        year1_target_multiplier_override=year1_target_multiplier_override,
+        year2_target_multiplier_override=year2_target_multiplier_override,
+        year3_target_multiplier_override=year3_target_multiplier_override,
+        year4_target_multiplier_override=year4_target_multiplier_override,
+    )
+    model = built["model"]
+    employees = built["employees"]
+    days = built["days"]
+    T = built["T"]
+    roles = built["roles"]
+    department_roles = built["department_roles"]
+    all_roles_including_forced = built["all_roles_including_forced"]
+    qual = built["qual"]
+    work = built["work"]
+    assign = built["assign"]
+    weekly_hour_limits = built["weekly_hour_limits"]
+    target_weekly_hours = built["target_weekly_hours"]
+    unavailable = built["unavailable"]
+    ROLE_DISPLAY_NAMES = built["ROLE_DISPLAY_NAMES"]
+    department_hour_targets = built["department_hour_targets"]
+    department_max_hours = built["department_max_hours"]
+    primary_department_for_employee = built["primary_department_for_employee"]
+    front_desk_enabled = built["front_desk_enabled"]
+    forced_assignments = built["forced_assignments"]
+    forced_employee_days_with_gaps = built["forced_employee_days_with_gaps"]
+    timeset_details = built["timeset_details"]
+    front_desk_unavailable_slots = built["front_desk_unavailable_slots"]
+    training_available_overlap = built["training_available_overlap"]
+    validated_training = built["validated_training"]
+    TRAINING_MIN_SLOTS_LOCAL = built["TRAINING_MIN_SLOTS_LOCAL"]
+
     # ============================================================================
     # STEP 12: SOLVE THE MODEL
     # ============================================================================
-    
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = solver_max_time
+
+    effective_workers = (
+        num_workers if (num_workers is not None and num_workers > 0) else (os.cpu_count() or 1)
+    )
 
     stop_event = threading.Event()
     progress_thread = None
@@ -1930,8 +2245,24 @@ def solve_schedule(
     print(f"   - {len(model_proto.variables)} total variables")
     print()
 
-    # Track total execution time
+    # Track total execution time (including coarse-grid warm start)
     start_time = time.time()
+    warm_elapsed = _apply_coarse_grid_warm_start(
+        built,
+        solver_max_time=float(solver_max_time),
+        num_workers=num_workers,
+        effective_workers=effective_workers,
+    )
+    remaining_time = max(0.5, float(solver_max_time) - warm_elapsed) if solver_max_time else 0.0
+
+    solver = cp_model.CpSolver()
+    _configure_main_solver_parameters(
+        solver,
+        model=model,
+        time_limit=remaining_time,
+        num_workers=num_workers,
+        effective_workers=effective_workers,
+    )
     status = solver.solve(model)
     stop_event.set()
     if progress_thread:
@@ -1961,7 +2292,7 @@ def solve_schedule(
         # Check for shift gaps (non-contiguous work without timeset gaps)
         for e in employees:
             for d in days:
-                working_slots = [t for t in T if solver.value(work[e, d, t])]
+                working_slots = [t for t in T if (e, d, t) in work and solver.value(work[e, d, t])]
                 if len(working_slots) >= 2:
                     # Check for gaps
                     sorted_slots = sorted(working_slots)
