@@ -109,7 +109,7 @@ jobs:
           unset CSC_LINK
           unset CSC_KEY_PASSWORD
           unset CSC_NAME
-          pnpm run package -- --mac --${{ matrix.arch }} --publish never
+          pnpm run package --mac --${{ matrix.arch }} --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Disable code signing identity auto-discovery
@@ -118,7 +118,7 @@ jobs:
       - name: Build Electron app (Windows)
         if: matrix.platform == 'win'
         working-directory: electron-app
-        run: pnpm run package -- --win --publish never
+        run: pnpm run package --win --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -182,7 +182,7 @@ jobs:
       - name: Build Electron app (Linux)
         if: matrix.platform == 'linux'
         working-directory: electron-app
-        run: pnpm run package -- --linux --publish never
+        run: pnpm run package --linux --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
