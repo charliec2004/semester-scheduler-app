@@ -28,6 +28,7 @@ def print_schedule(
     department_max_hours,
     primary_frontdesk_department,
     front_desk_enabled,
+    warm_start_time: float = 0.0,
 ):
     """
     Display the schedule in a readable format with statistics.
@@ -47,8 +48,15 @@ def print_schedule(
 
     print(f"\nSolution found!")
     print(f"\nSolver Statistics:")
+    solver_compute_time = solver.wall_time + warm_start_time
     print(f"  - Total execution time: {total_time:.2f} seconds")
-    print(f"  - Solver computation time: {solver.wall_time:.2f} seconds")
+    if warm_start_time > 0:
+        print(
+            f"  - Solver computation time: {solver_compute_time:.2f} seconds "
+            f"(warm start: {warm_start_time:.2f}s, main: {solver.wall_time:.2f}s)"
+        )
+    else:
+        print(f"  - Solver computation time: {solver_compute_time:.2f} seconds")
     print(f"  - Branches explored: {solver.num_branches:,}")
     print(f"  - Conflicts encountered: {solver.num_conflicts:,}")
 

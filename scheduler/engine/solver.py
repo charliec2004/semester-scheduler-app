@@ -310,18 +310,19 @@ def _apply_coarse_grid_warm_start(
     solver_max_time: float,
     num_workers: int | None,
     effective_workers: int,
-) -> float:
+) -> tuple[float, bool]:
     """Try a fast coarse-grid (60m, fallback 30m) solve to populate `model.solution_hint`.
 
-    Returns wall seconds spent in warm start.
+    Returns `(elapsed_seconds, found_hint)`.
     """
     model: cp_model.CpModel = built["model"]
     if solver_max_time < 5 or len(model.Proto().variables) < 2000:
-        return 0.0
+        return 0.0, False
 
     t0 = time.perf_counter()
     hard_budget = min(5.0 if effective_workers == 1 else 3.5, solver_max_time * 0.30)
     soft_budget = min(2.5, hard_budget)
+    found_hint = False
 
     for step in (6, 3):
         elapsed = time.perf_counter() - t0
@@ -350,11 +351,12 @@ def _apply_coarse_grid_warm_start(
             hint.Clear()
             hint.vars.extend(range(len(sol)))
             hint.values.extend(sol)
+            found_hint = True
             break
         if warm_status != cp_model.INFEASIBLE:
             break
 
-    return time.perf_counter() - t0
+    return time.perf_counter() - t0, found_hint
 
 
 def _configure_main_solver_parameters(
@@ -461,6 +463,10 @@ def _build_scheduling_model(
         if favored_student_min_shift_hours_override is not None
         else FAVORED_MIN_SLOTS
     )
+    if FAVORED_MIN_SLOTS_LOCAL <= 0:
+        raise ValueError(
+            "--favored-student-min-shift-hours must be greater than 0 (at least one 10-minute slot)."
+        )
     FAVORED_MAX_SLOTS_LOCAL = (
         hours_to_slots(favored_student_daily_max_hours_override)
         if favored_student_daily_max_hours_override is not None
@@ -1258,16 +1264,22 @@ def _build_scheduling_model(
                     for t, av in r_slot_vars.items():
                         assign[(e, d, t, r)] = av
                     has_forced_r = bool(forced_slots_by_emp_day_role.get((e, d, r)))
-                    role_active[(e, d, r)] = _add_contiguous_block_constraints(
-                        model,
-                        r_slot_vars,
-                        role_runs[(e, d, r)],
-                        min_len=min_role_slots_edr[(e, d, r)],
-                        max_len=max_slots_today,
-                        max_blocks=1,
-                        prefix=f"role[{e},{d},{r}]",
-                        forced_active=has_forced_r,
-                    )
+                    if r != FRONT_DESK_ROLE and r not in qual[e]:
+                        # Unqualified forced department role: every slot in role_runs is already
+                        # forced to 1, and per-role contiguity never bridges gaps across missing
+                        # unqualified slots (front_desk still enforces contiguity via Step 9B).
+                        role_active[(e, d, r)] = 1
+                    else:
+                        role_active[(e, d, r)] = _add_contiguous_block_constraints(
+                            model,
+                            r_slot_vars,
+                            role_runs[(e, d, r)],
+                            min_len=min_role_slots_edr[(e, d, r)],
+                            max_len=max_slots_today,
+                            max_blocks=1,
+                            prefix=f"role[{e},{d},{r}]",
+                            forced_active=has_forced_r,
+                        )
 
                 seen_slot_links: set[tuple[int, ...]] = set()
                 for t in slots_ed:
@@ -1602,10 +1614,6 @@ def _build_scheduling_model(
     department_target_score = 0
     department_large_deviation_penalty = 0
     threshold_units = int(round(department_hour_threshold * DEPARTMENT_UNITS_PER_HOUR))
-    dept_penalties_nonneg = (
-        objective_weights.department_target >= 0
-        and DEPARTMENT_LARGE_DEVIATION_PENALTY_LOCAL >= 0
-    )
 
     for role in department_roles:
         target_hours = department_hour_targets.get(role)
@@ -1616,6 +1624,16 @@ def _build_scheduling_model(
         adjusted_target_hours = min(target_hours, max_capacity_hours, max_requirement_hours)
         target_units = int(round(adjusted_target_hours * DEPARTMENT_UNITS_PER_HOUR))
         total_role_units = department_effective_units[role]
+
+        favor_mult = (
+            FAVOR_DEPARTMENT_TARGET_MULTIPLIER_LOCAL * favored_departments_normalized.get(role).multiplier
+            if role in favored_departments_normalized
+            else 1.0
+        )  # type: ignore
+        dept_penalties_nonneg = (
+            objective_weights.department_target * favor_mult >= 0
+            and DEPARTMENT_LARGE_DEVIATION_PENALTY_LOCAL * favor_mult >= 0
+        )
 
         if dept_penalties_nonneg:
             max_over = min(400, max(0, department_max_units[role] - target_units))
@@ -1628,11 +1646,6 @@ def _build_scheduling_model(
         under: cp_model.IntVar | int = model.new_int_var(0, max_under, f"department_under[{role}]") if max_under > 0 else 0
         model.add(total_role_units == target_units + over - under)
 
-        favor_mult = (
-            FAVOR_DEPARTMENT_TARGET_MULTIPLIER_LOCAL * favored_departments_normalized.get(role).multiplier
-            if role in favored_departments_normalized
-            else 1.0
-        )  # type: ignore
         department_target_score -= favor_mult * (over + under)
 
         if threshold_units > 0:
@@ -1655,10 +1668,6 @@ def _build_scheduling_model(
     # Employee weekly hour limits, target adherence, and large deviation penalties
     target_adherence_score = 0
     large_deviation_penalty = 0
-    emp_penalties_nonneg = (
-        objective_weights.target_adherence >= 0
-        and EMPLOYEE_LARGE_DEVIATION_PENALTY_LOCAL >= 0
-    )
 
     total_forced_dept_slots = sum(
         1 for (emp, day, slot, role) in forced_assignments
@@ -1718,6 +1727,19 @@ def _build_scheduling_model(
                     >= feasible_lower
                 )
 
+        year = employee_year.get(e, 2)
+        year_multiplier = YEAR_TARGET_MULTIPLIERS_LOCAL.get(year, 1.0)
+        emp_lower = e.lower()
+        favored_multiplier = (
+            FAVOR_TARGET_MULTIPLIER_LOCAL * favored_employees_normalized.get(emp_lower, 0)
+            if emp_lower in favored_employees_normalized
+            else 1.0
+        )
+        emp_penalties_nonneg = (
+            objective_weights.target_adherence * favored_multiplier * year_multiplier >= 0
+            and EMPLOYEE_LARGE_DEVIATION_PENALTY_LOCAL * favored_multiplier >= 0
+        )
+
         if emp_penalties_nonneg:
             max_over_e = min(100, max(0, feasible_upper - target_slots))
             max_under_e = min(100, max(0, target_slots - feasible_lower))
@@ -1729,14 +1751,6 @@ def _build_scheduling_model(
         under_target: cp_model.IntVar | int = model.new_int_var(0, max_under_e, f"under_target[{e}]") if max_under_e > 0 else 0
         model.add(total_slots == target_slots + over_target - under_target)
 
-        year = employee_year.get(e, 2)
-        year_multiplier = YEAR_TARGET_MULTIPLIERS_LOCAL.get(year, 1.0)
-        emp_lower = e.lower()
-        favored_multiplier = (
-            FAVOR_TARGET_MULTIPLIER_LOCAL * favored_employees_normalized.get(emp_lower, 0)
-            if emp_lower in favored_employees_normalized
-            else 1.0
-        )
         target_adherence_score -= favored_multiplier * year_multiplier * (over_target + under_target)
 
         thresh = LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL
@@ -1821,9 +1835,15 @@ def _build_scheduling_model(
                 p2_feasible = t in workable_slots[person_two][d]
                 if not (p1_feasible and p2_feasible):
                     continue
+                p1_has_role = dept in qual[person_one] or (person_one, d, t, dept) in forced_assignments
+                p2_has_role = dept in qual[person_two] or (person_two, d, t, dept) in forced_assignments
+                if not (p1_has_role and p2_has_role):
+                    continue
+                # Count available overlap from workable slots + qualification (independent of
+                # downstream variable pruning so goal capping and diagnostics stay unchanged).
+                available_overlap_slots += 1
                 if (person_one, d, t, dept) not in assign or (person_two, d, t, dept) not in assign:
                     continue
-                available_overlap_slots += 1
                 overlap = model.new_bool_var(f"training_overlap[{idx},{d},{t}]")
                 assign_one = assign[(person_one, d, t, dept)]
                 assign_two = assign[(person_two, d, t, dept)]
@@ -2226,7 +2246,11 @@ def solve_schedule(
     print(f"   - {len(employees)} employees")
     print(f"   - {len(days)} days")
     print(f"   - {len(T)} time slots per day")
-    print(f"   - {len(assign)} assignment variables")
+    distinct_assign_vars = len({v.index for v in assign.values()})
+    if distinct_assign_vars == len(assign):
+        print(f"   - {distinct_assign_vars} assignment variables")
+    else:
+        print(f"   - {distinct_assign_vars} assignment variables ({len(assign)} feasible role-slots)")
 
     # Debug: Validate model before solving
     validation_errors = model.validate()
@@ -2242,13 +2266,22 @@ def solve_schedule(
 
     # Track total execution time (including coarse-grid warm start)
     start_time = time.time()
-    warm_elapsed = _apply_coarse_grid_warm_start(
+    warm_elapsed, warm_found_hint = _apply_coarse_grid_warm_start(
         built,
         solver_max_time=float(solver_max_time),
         num_workers=num_workers,
         effective_workers=effective_workers,
     )
-    remaining_time = max(0.5, float(solver_max_time) - warm_elapsed) if solver_max_time else 0.0
+    if solver_max_time:
+        # Deduct warm-start time only when it produced a usable hint; if warm start
+        # failed, restore the full budget to the main solve.
+        remaining_time = (
+            max(0.5, float(solver_max_time) - warm_elapsed)
+            if warm_found_hint
+            else float(solver_max_time)
+        )
+    else:
+        remaining_time = 0.0
 
     solver = cp_model.CpSolver()
     _configure_main_solver_parameters(
@@ -2512,6 +2545,7 @@ def solve_schedule(
         department_max_hours,
         primary_department_for_employee,
         front_desk_enabled,
+        warm_start_time=warm_elapsed,
     )
     export_schedule_to_excel(
         status,
