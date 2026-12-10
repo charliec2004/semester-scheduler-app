@@ -66,14 +66,16 @@
       "target": [
         "dmg",
         "zip"
-      ]
+      ],
+      "artifactName": "${productName}-${version}-${arch}-mac.${ext}"
     },
     "win": {
       "icon": "assets/icon.ico",
       "target": [
         "nsis",
-        "portable"
-      ]
+        "zip"
+      ],
+      "artifactName": "${productName}-${version}-${arch}-win.${ext}"
     },
     "linux": {
       "icon": "assets/icon.png",
@@ -85,7 +87,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "${productName}-Setup-${version}.${ext}"
     }
   },
   "dependencies": {

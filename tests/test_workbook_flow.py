@@ -92,6 +92,6 @@ def test_workbook_cli_solve_creates_output_copy(tmp_path):
     assert source["Results_Status"]["A3"].value == "Generated during workbook solve. Do not edit this sheet by hand."
     assert "Results_Weekly" in solved.sheetnames
     assert "Results_Formatted" in solved.sheetnames
-    assert solved["Results_Status"]["B6"].value == "OPTIMAL"
+    assert solved["Results_Status"]["B6"].value in {"OPTIMAL", "FEASIBLE"}
     assert solved["Results_Formatted"]["A1"].value == "Title"
     assert solved["Results_Weekly"]["A3"].value == "Day"

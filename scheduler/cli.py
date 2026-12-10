@@ -825,7 +825,25 @@ def _run_workbook_solve(input_workbook: Path, output_path: Path | None) -> None:
     print(f"Created solved workbook: {destination}")
 
 
+def use_utf8_output() -> None:
+    """Write stdout/stderr as UTF-8 so report symbols such as "└─" never crash.
+
+    On Windows, a piped stdout (as when the desktop app runs the solver) defaults
+    to the ANSI code page, which cannot encode those symbols and raised
+    UnicodeEncodeError mid-solve.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> None:
+    use_utf8_output()
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args and raw_args[0] == "workbook":
         workbook_parser = build_workbook_parser()
