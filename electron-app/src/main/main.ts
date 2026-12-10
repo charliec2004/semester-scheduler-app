@@ -159,23 +159,21 @@ function getResourcePath(relativePath: string): string {
   return path.join(getProjectRoot(), relativePath);
 }
 
+function getBundledPythonPath(): string {
+  return process.platform === 'win32'
+    ? path.join(process.resourcesPath, 'python', 'python.exe')
+    : path.join(process.resourcesPath, 'python', 'bin', 'python3');
+}
+
 function getPythonPath(): string {
   if (app.isPackaged) {
-    const platform = process.platform;
-    // Check for bundled Python first
-    let bundledPython: string;
-    if (platform === 'win32') {
-      bundledPython = path.join(process.resourcesPath, 'python', 'python.exe');
-    } else {
-      bundledPython = path.join(process.resourcesPath, 'python', 'bin', 'python3');
-    }
-    // If bundled Python exists, use it; otherwise fall back to system Python
+    const bundledPython = getBundledPythonPath();
     if (fs.existsSync(bundledPython)) {
       return bundledPython;
     }
     // Fall back to system Python
     console.log('Bundled Python not found, using system Python');
-    return platform === 'win32' ? 'python' : 'python3';
+    return process.platform === 'win32' ? 'python' : 'python3';
   }
   const projectRoot = getProjectRoot();
   const developmentCandidates = process.platform === 'win32'
@@ -194,75 +192,114 @@ function getPythonPath(): string {
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 
+function isBundledPython(pythonPath: string): boolean {
+  return app.isPackaged && pythonPath === getBundledPythonPath();
+}
+
+/**
+ * Interpreter flags and environment for every Python launch.
+ *
+ * UTF-8 output: on Windows a piped stdout otherwise uses the ANSI code page and the
+ * solver's report symbols crash it. Isolation (-E -s): the bundled interpreter must
+ * ignore another Python's PYTHONHOME/PYTHONPATH and the user's site-packages.
+ */
+function getPythonLaunch(pythonPath: string): { flags: string[]; env: NodeJS.ProcessEnv } {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PYTHONUNBUFFERED: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
+  };
+  const flags = isBundledPython(pythonPath) ? ['-E', '-s', '-X', 'utf8', '-u'] : [];
+  return { flags, env };
+}
+
+function getPythonInstallInstructions(): string {
+  if (process.platform === 'win32') {
+    return 'Please install Python 3.12+ from https://python.org and ensure it is added to your PATH during installation.';
+  }
+  if (process.platform === 'darwin') {
+    return 'Please install Python 3.12+ using: brew install python3\nOr download from https://python.org';
+  }
+  return 'Please install Python 3.12+ using your package manager (e.g., apt install python3) or from https://python.org';
+}
+
+function lastLines(text: string, count: number): string {
+  return text.trim().split(/\r?\n/).slice(-count).join('\n');
+}
+
 // Check if Python is available and has required packages
 async function checkPythonAvailability(): Promise<{ available: boolean; error?: string }> {
   const pythonPath = getPythonPath();
-  
+  const launch = getPythonLaunch(pythonPath);
+  const notInstalled = `Python is not installed or not found in PATH.\n\n${getPythonInstallInstructions()}`;
+
   return new Promise((resolve) => {
     // First check if Python exists
-    const checkProcess = spawn(pythonPath, ['--version'], {
-      env: { ...process.env },
-    });
-    
+    const checkProcess = spawn(pythonPath, [...launch.flags, '--version'], { env: launch.env });
+
     // Consume stdout/stderr to prevent buffer overflow
     checkProcess.stdout?.on('data', () => {});
     checkProcess.stderr?.on('data', () => {});
-    
+
     checkProcess.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'ENOENT') {
-        const platform = process.platform;
-        let installInstructions: string;
-        
-        if (platform === 'win32') {
-          installInstructions = 'Please install Python 3.12+ from https://python.org and ensure it is added to your PATH during installation.';
-        } else if (platform === 'darwin') {
-          installInstructions = 'Please install Python 3.12+ using: brew install python3\nOr download from https://python.org';
-        } else {
-          installInstructions = 'Please install Python 3.12+ using your package manager (e.g., apt install python3) or from https://python.org';
-        }
-        
-        resolve({
-          available: false,
-          error: `Python is not installed or not found in PATH.\n\n${installInstructions}`,
-        });
-      } else {
-        resolve({
-          available: false,
-          error: `Failed to start Python: ${err.message}`,
-        });
-      }
+      resolve({
+        available: false,
+        error: err.code === 'ENOENT' ? notInstalled : `Failed to start Python: ${err.message}`,
+      });
     });
-    
+
     checkProcess.on('close', (code: number | null) => {
-      if (code === 0) {
-        // Python exists, now check for required packages
-        const checkPackages = spawn(pythonPath, ['-c', 'import ortools; import pandas; import openpyxl; import xlsxwriter'], {
-          env: { ...process.env },
-        });
-        
-        // Consume stderr to prevent buffer overflow
-        checkPackages.stderr?.on('data', () => {});
-        
-        checkPackages.on('close', (pkgCode: number | null) => {
-          if (pkgCode === 0) {
-            resolve({ available: true });
-          } else {
-            resolve({
-              available: false,
-              error: `Python is installed but missing required packages.\n\nPlease run:\n${pythonPath === 'python' || pythonPath === 'python3' ? 'pip' : pythonPath.replace('python', 'pip')} install ortools pandas openpyxl xlsxwriter\n\nOr: pip install -r requirements.txt`,
-            });
-          }
-        });
-        
-        checkPackages.on('error', () => {
-          resolve({ available: true }); // Assume OK if we can't check
-        });
-      } else {
+      if (code !== 0) {
+        // 9009: the Windows "python" alias that only opens the Microsoft Store
         resolve({
           available: false,
-          error: `Python check failed with exit code ${code}`,
+          error: process.platform === 'win32' && code === 9009
+            ? notInstalled
+            : `Python check failed with exit code ${code}`,
         });
+        return;
       }
+
+      // Python exists, now check for required packages
+      const checkPackages = spawn(
+        pythonPath,
+        [...launch.flags, '-c', 'import ortools.sat.python.cp_model; import pandas; import openpyxl; import xlsxwriter'],
+        { env: launch.env },
+      );
+
+      let importError = '';
+      checkPackages.stdout?.on('data', () => {});
+      checkPackages.stderr?.setEncoding('utf8');
+      checkPackages.stderr?.on('data', (text: string) => {
+        importError += text;
+      });
+
+      checkPackages.on('close', (pkgCode: number | null) => {
+        if (pkgCode === 0) {
+          resolve({ available: true });
+          return;
+        }
+        const details = lastLines(importError, 6);
+        if (isBundledPython(pythonPath)) {
+          const runtimeHint = process.platform === 'win32' && /DLL load failed/i.test(importError)
+            ? '\n\nInstall the Microsoft Visual C++ Redistributable (x64) from https://aka.ms/vs/17/release/vc_redist.x64.exe, then try again.'
+            : '\n\nReinstalling the app may fix this.';
+          resolve({
+            available: false,
+            error: `The scheduler's bundled Python could not load its packages.${runtimeHint}${details ? `\n\nDetails:\n${details}` : ''}`,
+          });
+          return;
+        }
+        resolve({
+          available: false,
+          error: `Python is installed but missing required packages.\n\nPlease run:\n"${pythonPath}" -m pip install ortools pandas openpyxl xlsxwriter\n\nOr: pip install -r requirements.txt${details ? `\n\nDetails:\n${details}` : ''}`,
+        });
+      });
+
+      checkPackages.on('error', (err: Error) => {
+        resolve({ available: false, error: `Failed to check Python packages: ${err.message}` });
+      });
     });
   });
 }
@@ -757,10 +794,14 @@ function registerIpcHandlers(): void {
 
     console.log('Running solver:', pythonPath, [mainScript, ...args].join(' '));
 
-    activeSolverProcess = spawn(pythonPath, [mainScript, ...args], {
+    const launch = getPythonLaunch(pythonPath);
+    activeSolverProcess = spawn(pythonPath, [...launch.flags, mainScript, ...args], {
       cwd: path.dirname(mainScript),
-      env: { ...process.env, PYTHONUNBUFFERED: '1' },
+      env: launch.env,
     });
+    // Decode as UTF-8 across chunk boundaries so multi-byte symbols are never split
+    activeSolverProcess.stdout?.setEncoding('utf8');
+    activeSolverProcess.stderr?.setEncoding('utf8');
 
     // Send periodic progress updates based on elapsed time
     const progressInterval = setInterval(() => {
@@ -778,13 +819,11 @@ function registerIpcHandlers(): void {
       } as SolverProgress);
     }, 500);
 
-    activeSolverProcess.stdout?.on('data', (data: Buffer) => {
-      const text = data.toString();
+    activeSolverProcess.stdout?.on('data', (text: string) => {
       mainWindow?.webContents.send('solver:log', { runId, text, type: 'stdout' });
     });
 
-    activeSolverProcess.stderr?.on('data', (data: Buffer) => {
-      const text = data.toString();
+    activeSolverProcess.stderr?.on('data', (text: string) => {
       mainWindow?.webContents.send('solver:log', { runId, text, type: 'stderr' });
     });
 

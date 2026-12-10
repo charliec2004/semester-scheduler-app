@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+  # Manual runs build and smoke-test every platform without publishing a release
+  workflow_dispatch:
 
 # Cancel in-progress runs for same ref
 concurrency:
@@ -22,12 +24,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS builds (arm64 + x64)
+          # macOS: one runner per architecture, because the bundled Python and its
+          # native packages (ortools, numpy) must match the Mac they run on
           - os: macos-latest
             platform: mac
             arch: arm64
-          # Note: x64 macOS build skipped - macos-latest is arm64 only on free tier
-          # Both architectures are built on arm64 via electron-builder's universal build
+          - os: macos-15-intel
+            platform: mac
+            arch: x64
           # Windows build
           - os: windows-latest
             platform: win
@@ -105,13 +109,7 @@ jobs:
           unset CSC_LINK
           unset CSC_KEY_PASSWORD
           unset CSC_NAME
-          # Build architectures separately to avoid hdiutil race conditions
-          echo "Building ARM64..."
-          pnpm run package -- --mac --arm64 --publish never
-          echo "Waiting for disk to settle..."
-          sleep 10
-          echo "Building x64..."
-          pnpm run package -- --mac --x64 --publish never
+          pnpm run package -- --mac --${{ matrix.arch }} --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Disable code signing identity auto-discovery
@@ -133,10 +131,27 @@ jobs:
           if (-not (Test-Path $Python)) {
             throw "Bundled Python was not found at $Python"
           }
-          & $Python -c "import ortools; import pandas; import openpyxl; import xlsxwriter"
+          & $Python -E -s -c "import ortools.sat.python.cp_model; import pandas; import openpyxl; import xlsxwriter"
           if ($LASTEXITCODE -ne 0) {
             throw "Bundled Python dependency check failed with exit code $LASTEXITCODE"
           }
+
+          # OR-Tools must load the Visual C++ runtime shipped in the bundle, not the
+          # runner's System32 copy, so it also works on PCs without the redistributable
+          $PythonHome = (Resolve-Path "release\win-unpacked\resources\python").Path
+          $Loaded = & $Python -E -s -c "import ctypes, ortools.sat.python.cp_model; k = ctypes.WinDLL('kernel32'); k.GetModuleHandleW.restype = ctypes.c_void_p; h = k.GetModuleHandleW('msvcp140.dll'); b = ctypes.create_unicode_buffer(1024); k.GetModuleFileNameW(ctypes.c_void_p(h), b, 1024) if h else None; print(b.value if h else 'not-loaded')"
+          Write-Host "msvcp140.dll loaded from: $Loaded"
+          if ($Loaded -ne 'not-loaded' -and -not $Loaded.StartsWith($PythonHome, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "OR-Tools loaded msvcp140.dll from outside the bundle: $Loaded"
+          }
+
+          # Run a real solve the way the app does: piped stdout, same interpreter flags
+          $Out = Join-Path $env:RUNNER_TEMP "smoke-schedule.xlsx"
+          & $Python -E -s -X utf8 -u "release\win-unpacked\resources\python\main.py" samples\employees.csv samples\requirements.csv --max-solve-seconds 20 --output $Out *> smoke-solve.log
+          $SolveCode = $LASTEXITCODE
+          Get-Content smoke-solve.log -Tail 20
+          if ($SolveCode -ne 0) { throw "Bundled solver run failed with exit code $SolveCode" }
+          if (-not (Test-Path $Out)) { throw "Bundled solver did not write $Out" }
 
           $Executable = "release\win-unpacked\Scheduler.exe"
           if (-not (Test-Path $Executable)) {
@@ -149,24 +164,20 @@ jobs:
           }
           Stop-Process -Id $AppProcess.Id -Force
 
-      # NSIS ignores artifactName - rename files to match what latest.yml expects
-      - name: Fix Windows installer filename
-        if: matrix.platform == 'win'
-        working-directory: electron-app/release
-        shell: bash
+      - name: Smoke test packaged macOS app
+        if: matrix.platform == 'mac'
+        working-directory: electron-app
         run: |
-          echo "Before rename:"
-          ls -la *.exe || true
-          # Rename Scheduler.Setup.X.X.X.exe to Scheduler-Setup-X.X.X.exe
-          for f in Scheduler.Setup.*.exe; do
-            if [ -f "$f" ]; then
-              newname=$(echo "$f" | sed 's/Scheduler\.Setup\./Scheduler-Setup-/')
-              echo "Renaming $f to $newname"
-              mv "$f" "$newname"
-            fi
-          done
-          echo "After rename:"
-          ls -la *.exe || true
+          # Each runner builds one architecture, so exactly one app folder exists
+          APP=$(ls -d release/mac*/Scheduler.app | head -1)
+          PY_HOME="$APP/Contents/Resources/python"
+          file "$PY_HOME/bin/python3"
+          "$PY_HOME/bin/python3" -E -s -X utf8 -u "$PY_HOME/main.py" \
+            samples/employees.csv samples/requirements.csv \
+            --max-solve-seconds 20 --output "$RUNNER_TEMP/smoke-schedule.xlsx" > smoke-solve.log 2>&1 \
+            || { tail -40 smoke-solve.log; exit 1; }
+          tail -20 smoke-solve.log
+          test -f "$RUNNER_TEMP/smoke-schedule.xlsx"
 
       - name: Build Electron app (Linux)
         if: matrix.platform == 'linux'
@@ -186,7 +197,7 @@ jobs:
         if: matrix.platform == 'mac'
         uses: actions/upload-artifact@v7
         with:
-          name: mac
+          name: mac-${{ matrix.arch }}
           path: |
             electron-app/release/*.dmg
             electron-app/release/*.zip
@@ -218,6 +229,7 @@ jobs:
   # Create release with all artifacts
   release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -239,10 +251,11 @@ jobs:
         run: |
           mkdir -p release-assets
           
-          # macOS (both arm64 and x64 from single build)
-          if [ -d "artifacts/mac" ]; then
-            cp artifacts/mac/* release-assets/ 2>/dev/null || true
-          fi
+          # macOS (one artifact per architecture; the mac updater reads release assets,
+          # not latest-mac.yml, so either runner's copy of that file is fine)
+          for dir in artifacts/mac-*; do
+            [ -d "$dir" ] && cp "$dir"/* release-assets/ 2>/dev/null || true
+          done
           
           # Windows
           if [ -d "artifacts/windows" ]; then

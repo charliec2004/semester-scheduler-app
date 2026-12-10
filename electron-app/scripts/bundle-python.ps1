@@ -61,11 +61,35 @@ Write-Host "Python extracted successfully"
 # Upgrade pip and install dependencies
 Write-Host "Installing dependencies..."
 & $PythonBin -m pip install --upgrade pip
+if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed with exit code $LASTEXITCODE" }
 & $PythonBin -m pip install -r $Requirements
+if ($LASTEXITCODE -ne 0) { throw "Dependency install failed with exit code $LASTEXITCODE" }
 
-# Verify installation
+# OR-Tools needs the Microsoft Visual C++ runtime (msvcp140.dll and friends), which
+# many PCs lack or have in an older version. Ship it next to python.exe: Windows
+# searches the application directory first when Python loads extension modules.
+# These DLLs are redistributable with an application ("app-local" deployment).
+Write-Host "Bundling Visual C++ runtime..."
+$PythonHome = Split-Path -Parent $PythonBin
+$System32 = Join-Path $env:WINDIR "System32"
+$RuntimeDlls = @(
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll"
+)
+foreach ($Dll in $RuntimeDlls) {
+    $Source = Join-Path $System32 $Dll
+    if (Test-Path $Source) {
+        Copy-Item -Force $Source (Join-Path $PythonHome $Dll)
+        Write-Host "  $Dll"
+    } elseif ($Dll -in @("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
+        throw "Required Visual C++ runtime file $Dll was not found in $System32"
+    }
+}
+
+# Verify installation (loading cp_model pulls in the native OR-Tools libraries)
 Write-Host "Verifying installation..."
-& $PythonBin -c "import ortools; import pandas; import openpyxl; import xlsxwriter; print('All packages installed successfully')"
+& $PythonBin -E -s -c "import ortools.sat.python.cp_model; import pandas; import openpyxl; import xlsxwriter; print('All packages installed successfully')"
+if ($LASTEXITCODE -ne 0) { throw "Bundled Python dependency check failed with exit code $LASTEXITCODE" }
 
 # Copy the scheduler module and main.py
 Write-Host "Copying scheduler module..."

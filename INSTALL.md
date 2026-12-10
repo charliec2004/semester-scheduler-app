@@ -87,9 +87,9 @@ pnpm run dist:linux  # Bundle Python + Build + Package for Linux
 
 **Output files:**
 - `release/mac-arm64/Scheduler.app` (Apple Silicon)
-- `release/mac-x64/Scheduler.app` (Intel)
-- `release/Scheduler-{version}-arm64.dmg`
-- `release/Scheduler-{version}-x64.dmg`
+- `release/mac/Scheduler.app` (Intel)
+- `release/Scheduler-{version}-arm64-mac.dmg`
+- `release/Scheduler-{version}-x64-mac.dmg`
 
 **App Size:** ~430MB (includes bundled Python + dependencies)
 
@@ -109,15 +109,15 @@ Or run: `xattr -cr /Applications/Scheduler.app`
 ### Windows
 
 **Output files:**
-- `release/Scheduler Setup {version}.exe` (installer)
-- `release/Scheduler {version}.exe` (portable)
+- `release/Scheduler-Setup-{version}.exe` (installer)
+- `release/Scheduler-{version}-x64-win.zip` (portable)
 - `release/win-unpacked/` (portable folder)
 
 **App Size:** ~400MB (includes bundled Python + dependencies)
 
 **Install:**
 - Run the `.exe` installer, or
-- Use the portable `.exe` directly, or
+- Unzip the portable `.zip` and run `Scheduler.exe`, or
 - Copy `win-unpacked/` folder to your preferred location
 
 ### Linux
