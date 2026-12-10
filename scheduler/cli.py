@@ -17,6 +17,7 @@ from scheduler.config import (
     SLOT_MINUTES,
     TIME_SLOT_STARTS,
     UNIVERSAL_WEEKLY_HOUR_CAP,
+    hours_to_slots,
 )
 from scheduler.domain.models import (
     EqualityRequest,
@@ -862,6 +863,12 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = build_parser()
     args = parser.parse_args(raw_args)
+
+    if (
+        args.favored_student_min_shift_hours is not None
+        and hours_to_slots(args.favored_student_min_shift_hours) <= 0
+    ):
+        parser.error("--favored-student-min-shift-hours must be greater than 0 (at least one 10-minute slot).")
 
     try:
         time_limit = args.max_solve_seconds if args.max_solve_seconds is not None else DEFAULT_SOLVER_MAX_TIME

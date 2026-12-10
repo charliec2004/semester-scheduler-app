@@ -261,13 +261,26 @@ When objectives compete, the model prioritizes by weight:
 
 ---
 
-## Model Statistics
+## Model Statistics & Formulation
 
-- **Employees**: 13
-- **Departments**: 6 + Front Desk
-- **Assignment variables**: ~5,940 on the current sample dataset
-- **Solve time**: ~60 seconds
-- **Solver**: CP-SAT (Constraint Programming)
+On the bundled sample dataset (`electron-app/samples/employees.csv` and `requirements.csv`):
+
+- **Employees**: 12
+- **Departments**: 5 + Front Desk
+- **Total variables**: ~9,138 (down from ~39,098 before reformulation)
+- **Constraints**: ~21,827 (down from ~41,481; ~25k linear terms vs ~405k before)
+- **Presolve time**: <1 second
+- **Default solve budget**: 60 seconds (finds a high-quality schedule in a few seconds on both multi-core and single-worker runs)
+- **Solver**: Google OR-Tools CP-SAT
+
+### Reformulation & Search Strategy
+
+The CP-SAT model in `scheduler/engine/solver.py` preserves the exact feasible region and objective function while keeping the model compact:
+
+1. **Feasible-run variable pruning**: Variables are created only for contiguous available slot runs that can satisfy shift and role minimums (iterated to fixed point with front-desk feasibility and forced timesets). Guaranteed-equal middle slots in short single-block runs share a single `BoolVar`, and single-role employee-days share variables directly between `work` and `assign`.
+2. **Start-only contiguity & linear block bounds**: Shift and role contiguity use exact Boolean start indicators with `ExactlyOne` activation and linear minimum/maximum length bounds (`min_len * active <= sum <= max_len * active`), eliminating redundant end-transition variables and thousands of `!=` disallow constraints.
+3. **Compact supervision & objective terms**: Front-desk capacity and presence collapse into one `ExactlyOne` per slot with direct `work => has_front_desk` implications; department spread and collaboration share per-slot indicators; shift-length preference reuses daily active indicators and linearizes when `max_shift <= preferred_shift`.
+4. **Coarse-grid warm start & search parameters**: For non-trivial instances, a short coarse-grid pass (60-minute buckets, falling back to 30-minute buckets if infeasible) seeds a complete feasible `solution_hint` on the full 10-minute model. Probing is disabled during presolve (`cp_model_probing_level = 0`), single-worker runs use interleaved `core` + LNS (`interleave_search = True`, `use_lns = True`) so 1-thread environments (including `cp-sat-wasm`) converge reliably, and high-core runs trim redundant LP workers to give more CPU to LNS.
 
 ---
 
@@ -280,17 +293,15 @@ When objectives compete, the model prioritizes by weight:
 - Legacy 30-minute CSVs are still accepted and expanded automatically
 - `1` = available, `0` = unavailable
 
-### `cpd-requirements.csv`
+### `requirements.csv` (`cpd-requirements.csv`)
 
 - Department target and maximum hours
 - Used to set departmental staffing goals
 
-### `main.py`
+### `scheduler/engine/solver.py` & `scheduler/config.py`
 
-- Constraint programming model
-- Configurable weights in objective function (lines ~1010-1035)
-- Minimum collaborative hours dictionary (lines ~933-940)
-- Office coverage scoring (lines ~984-1002)
+- `scheduler/config.py`: Default objective weights, slot timing constants, minimum collaborative hours, and shift-length limits
+- `scheduler/engine/solver.py`: CP-SAT model construction (`_build_scheduling_model`), warm-start/parameter configuration, and schedule solving (`solve_schedule`)
 
 ---
 
