@@ -541,3 +541,37 @@ def test_sample_single_worker_feasible_and_results_tab_log_format(tmp_path):
     assert c_match and v_match
     total_vars = int(v_match.group(1).replace(",", ""))
     assert total_vars < 12000, f"Expected slimmed model (<12k vars), got {total_vars}"
+
+
+def test_department_scarcity_weight_override_scales_linearly(tmp_path):
+    """department_scarcity_weight_override must scale scarcity linearly, not quadratically."""
+    staff_csv = tmp_path / "staff.csv"
+    req_csv = tmp_path / "req.csv"
+
+    # Alice is forced onto front_desk for 6 slots and is the sole Marketing member (min_dept_size = 1).
+    pd.DataFrame([
+        _make_employee_row("Alice", "front_desk,marketing", 1, 4, 2, {"Mon": set(range(0, 6))}),
+    ]).to_csv(staff_csv, index=False)
+    pd.DataFrame([
+        {"department": "Marketing", "target_hours": 1, "max_hours": 4},
+    ]).to_csv(req_csv, index=False)
+
+    forced = [TimesetRequest(employee="Alice", day="Mon", department="front_desk", start_slot=0, end_slot=6)]
+    objectives = {}
+    for w in (0, 5, 10):
+        with redirect_stdout(io.StringIO()):
+            built = _build_scheduling_model(
+                staff_csv=staff_csv,
+                requirements_csv=req_csv,
+                front_desk_enabled=True,
+                timeset_requests=forced,
+                department_scarcity_weight_override=w,
+            )
+        solver = cp_model.CpSolver()
+        assert solver.solve(built["model"]) == cp_model.OPTIMAL
+        objectives[w] = solver.objective_value
+
+    # Expected penalty per slot: w * (DEPARTMENT_SCARCITY_BASE_WEIGHT / 1) * 6 slots = 60 * w
+    assert abs((objectives[0] - objectives[5]) - (5 * DEPARTMENT_SCARCITY_BASE_WEIGHT * 6)) < 1e-3
+    assert abs((objectives[0] - objectives[10]) - (10 * DEPARTMENT_SCARCITY_BASE_WEIGHT * 6)) < 1e-3
+

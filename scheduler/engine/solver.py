@@ -516,11 +516,6 @@ def _build_scheduling_model(
         if timeset_bonus_weight_override is not None
         else TIMESET_BONUS_WEIGHT
     )
-    DEPARTMENT_SCARCITY_BASE_WEIGHT_LOCAL = (
-        department_scarcity_weight_override
-        if department_scarcity_weight_override is not None
-        else DEPARTMENT_SCARCITY_BASE_WEIGHT
-    )
     LARGE_DEVIATION_SLOT_THRESHOLD_LOCAL = (
         hours_to_slots(large_deviation_threshold_hours_override)
         if large_deviation_threshold_hours_override is not None
@@ -1804,7 +1799,7 @@ def _build_scheduling_model(
             employee_departments = [r for r in qual[e] if r != FRONT_DESK_ROLE and r in department_roles]
             if employee_departments:
                 min_dept_size = min(department_sizes[dept] for dept in employee_departments)
-                scarcity_factor = DEPARTMENT_SCARCITY_BASE_WEIGHT_LOCAL / min_dept_size
+                scarcity_factor = DEPARTMENT_SCARCITY_BASE_WEIGHT / min_dept_size
                 department_scarcity_penalty -= scarcity_factor * front_desk_slots_by_employee[e]
 
     # ============================================================================
