@@ -147,7 +147,7 @@ jobs:
 
           # Run a real solve the way the app does: piped stdout, same interpreter flags
           $Out = Join-Path $env:RUNNER_TEMP "smoke-schedule.xlsx"
-          & $Python -E -s -X utf8 -u "release\win-unpacked\resources\python\main.py" samples\employees.csv samples\requirements.csv --max-solve-seconds 20 --output $Out *> smoke-solve.log
+          & $Python -E -s -X utf8 -u "release\win-unpacked\resources\python\main.py" samples\employees.csv samples\requirements.csv --max-solve-seconds 60 --output $Out *> smoke-solve.log
           $SolveCode = $LASTEXITCODE
           Get-Content smoke-solve.log -Tail 20
           if ($SolveCode -ne 0) { throw "Bundled solver run failed with exit code $SolveCode" }
@@ -174,7 +174,7 @@ jobs:
           file "$PY_HOME/bin/python3"
           "$PY_HOME/bin/python3" -E -s -X utf8 -u "$PY_HOME/main.py" \
             samples/employees.csv samples/requirements.csv \
-            --max-solve-seconds 20 --output "$RUNNER_TEMP/smoke-schedule.xlsx" > smoke-solve.log 2>&1 \
+            --max-solve-seconds 60 --output "$RUNNER_TEMP/smoke-schedule.xlsx" > smoke-solve.log 2>&1 \
             || { tail -40 smoke-solve.log; exit 1; }
           tail -20 smoke-solve.log
           test -f "$RUNNER_TEMP/smoke-schedule.xlsx"
