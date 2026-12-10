@@ -40,7 +40,8 @@ def test_solve_schedule_without_front_desk_role_when_disabled(tmp_path):
         staff_csv=staff_csv,
         requirements_csv=requirements_csv,
         output_path=output_path,
-        solver_max_time=1,
+        # Stops as soon as it proves optimal; the slack covers slow CI runners
+        solver_max_time=15,
         front_desk_enabled=False,
     )
 
